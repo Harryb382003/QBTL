@@ -89,8 +89,12 @@ Finder will relaunch automatically.
 
 ## Local configuration
 
-The installer and uninstaller use the same optional file at
-`~/.config/qbtl/find-torrent.conf`. To override the default bundle ID
+Finder v1.4 requires a Perlbrew interpreter in
+`~/.config/qbtl/find-torrent.conf`. Set PERL_BIN to match your installed version. Finder reads the literal $HOME prefix without evaluating shell commands.
+
+    PERL_BIN=$HOME/perl5/perlbrew/perls/perl-5.40.0/bin/perl
+
+To override the default bundle ID
 for an existing installation, use one line with no quotes or spaces.
 
     BUNDLE_ID=org.qbtl.find-torrent
@@ -102,7 +106,7 @@ Keep this file outside the repository. The scripts read it as data.
 - The workflow is a genuine Automator service, fully compatible with macOS metadata indexing.  
 - Written in zsh for macOS Sequoia 15.x and later (bash fallback supported).  
 - Uses mdfind (Spotlight index) for instantaneous search.  
-- Fully self-contained — no dependencies beyond macOS standard tools.  
+- Requires Perlbrew with Perl 5.40 or newer and common::sense.
 
 Optional file:  
 Find Torrent.workflow/Contents/version.plist  

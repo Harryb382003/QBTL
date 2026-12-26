@@ -1,0 +1,11 @@
+# Invoked explicitly through PERL_BIN by the Finder wrapper.
+use v5.40;
+use common::sense;
+use FindBin;
+use lib "$FindBin::RealBin/../lib";
+use QBTL::Search::Spotlight;
+
+die "Usage: qbtl-find-torrent NAME\n" unless @ARGV == 1;
+for my $path ( QBTL::Search::Spotlight::torrent_candidates($ARGV[0]) ) {
+  print $path, "\0" or die "Cannot write result: $!\n";
+}

@@ -35,8 +35,31 @@ echo "Visible name: $visible_name" >>"$LOG"
 # --------------------------------------------------
 #  Locate torrent candidates
 # --------------------------------------------------
-# We’ll output each path null-separated to handle spaces safely.
-IFS=$'\n' results=($(mdfind -name "${visible_name}" | grep -i '\.torrent$' | sort))
+config_file="$HOME/.config/qbtl/find-torrent.conf"
+PERL_BIN=""
+if [[ -r "$config_file" ]]; then
+    while IFS='=' read -r key value || [[ -n "$key" ]]; do
+        if [[ "$key" == PERL_BIN ]]; then
+            PERL_BIN=${value/#'$HOME\/'/$HOME\/}
+        fi
+    done < "$config_file"
+fi
+if [[ "$PERL_BIN" != "$HOME"/perl5/perlbrew/perls/*/bin/perl || ! -x "$PERL_BIN" ]]; then
+    echo "Missing or invalid Perlbrew PERL_BIN" >>"$LOG"
+    /usr/bin/osascript -e 'display alert "Configure PERL_BIN in ~/.config/qbtl/find-torrent.conf to use your Perlbrew installation."'
+    exit 1
+fi
+QBTL_FIND="$SRC_DIR/../../bin/qbtl-find-torrent"
+if [[ -f "$SRC_DIR/bin/qbtl-find-torrent" ]]; then
+    QBTL_FIND="$SRC_DIR/bin/qbtl-find-torrent"
+fi
+if ! paths_raw=$("$PERL_BIN" "$QBTL_FIND" "$visible_name" 2>>"$LOG"); then
+    echo "Torrent search failed" >>"$LOG"
+    /usr/bin/osascript -e 'display alert "Torrent search failed" message "See /tmp/find_torrent_run.log for details."'
+    exit 1
+fi
+# Split on NUL and discard the empty trailing field.
+results=(${(0)paths_raw})
 count=${#results[@]}
 echo "Found $count torrent(s)" >>"$LOG"
 

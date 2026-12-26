@@ -9,6 +9,7 @@ use File::Basename qw( dirname basename );
 use File::Spec;
 
 use QBTL::QBT::API;
+use QBTL::Search::Spotlight;
 
 sub new ( $class, %arg ) {
   $arg{api} //= QBTL::QBT::API->new;
@@ -690,7 +691,7 @@ sub _search_payload_root ( $self, %arg ) {
       if !@target;
 
   if ( $tool eq 'mdfind' ) {
-    my $mdfind = _command_path( 'mdfind' );
+    my $mdfind = QBTL::Search::Spotlight::command_path();
 
     return {
             ok                 => 0,
@@ -709,14 +710,13 @@ sub _search_payload_root ( $self, %arg ) {
       my $name = $target->{name};
       next if !defined $name || $name eq '';
 
-      my @cmd = ( $mdfind, '-name', $name );
-
-      open my $fh, '-|', @cmd
+      my $fh = QBTL::Search::Spotlight::open_name_search( $mdfind, $name )
           or do {
         push @problem, "mdfind failed for $name: $!";
         next;
           };
 
+      local $/ = "\0";
       while ( my $found = <$fh> ) {
         chomp $found;
         next if $found eq '';
@@ -734,7 +734,7 @@ sub _search_payload_root ( $self, %arg ) {
                  ),};
       }
 
-      close $fh;
+      close $fh or push @problem, "mdfind failed for $name (status $?)";
     }
 
     @candidate = sort {
@@ -837,16 +837,6 @@ sub _infer_payload_root_from_probe ( $found_path, $probe_path ) {
   }
 
   return $root;
-}
-
-sub _command_path ( $command ) {
-  for my $dir ( File::Spec->path ) {
-    next if !defined $dir || $dir eq '';
-    my $path = File::Spec->catfile( $dir, $command );
-    return $path if -x $path && !-d $path;
-  }
-
-  return;
 }
 
 sub _interpret_add_context ( $self, $context ) {

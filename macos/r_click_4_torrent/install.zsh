@@ -53,6 +53,9 @@ rm -rf "$WORKFLOW_DEST"
 cp -R "$WORKFLOW_SRC" "$WORKFLOW_DEST"
 
 echo "Copying scripts..."
+mkdir -p "$SUPPORT_DIR/bin" "$SUPPORT_DIR/lib/QBTL/Search"
+cp -f "$SRC_DIR/../../bin/qbtl-find-torrent" "$SUPPORT_DIR/bin/"
+cp -f "$SRC_DIR/../../lib/QBTL/Search/Spotlight.pm" "$SUPPORT_DIR/lib/QBTL/Search/"
 cp -f "$SRC_DIR/${NAME}.sh" "$SUPPORT_DIR/"
 cp -f "$SRC_DIR/"{GetFinderName.applescript,TorrentDialog.applescript} \
   "$SUPPORT_DIR/" 2>/dev/null || true
