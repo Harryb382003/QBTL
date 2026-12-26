@@ -11,6 +11,7 @@ use QBTL;
 use QBTL::QBT::API;
 use QBTL::Config;
 use QBTL::DB;
+use QBTL::DB::Queue;
 use QBTL::Help;
 use QBTL::Install::Setup;
 use QBTL::Process::Local;
@@ -265,6 +266,26 @@ sub _qbtl_home ( $self ) {
   return $db_path;
 }
 
+sub _reconcile_queues ( $self, $root, $verbose = 0 ) {
+  my $report = eval { QBTL::DB::Queue->new($root)->reconcile };
+  if (!$report) {
+    warn "Queue audit deferred: $@";
+    return 1;
+  }
+  my $failed = 0;
+  for my $queue (sort keys %$report) {
+    my $row = $report->{$queue};
+    if ($row->{error}) {
+      warn "$queue audit deferred: $row->{error}";
+      $failed = 1;
+      next;
+    }
+    say "$queue: ", join(', ', map { "$_=$row->{$_}" } qw(added updated unchanged removed))
+      if $verbose;
+  }
+  return $failed;
+}
+
 sub run_cli ( $self, @argv ) {
   my $cmd = shift @argv // 'help';
 
@@ -277,6 +298,10 @@ sub run_cli ( $self, @argv ) {
 
     return $self->{renderer}->help( QBTL::Help->topic( 'main' ) );
   }
+
+  my $root = $self->{config}->installation_root;
+  return $self->_reconcile_queues($root, 1) if $cmd eq 'audit';
+  $self->_reconcile_queues($root) if $cmd ne 'setup' && -d $root;
 
   if ( $cmd eq 'db' ) {
     my $subcmd = shift @argv // 'help';
@@ -810,6 +835,7 @@ installation.';
   }
 
   my $queue_dirs = $self->_installer->ensure_queue_dirs( $root );
+  $self->_reconcile_queues($root);
 
   return {
           ok         => 1,

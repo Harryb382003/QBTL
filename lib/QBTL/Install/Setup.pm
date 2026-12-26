@@ -149,7 +149,6 @@ sub _detect_local_search_tool ( $self ) {
 }
 
 sub ensure_queue_dirs ( $self, $root ) {
-  my $root = $self->{config}->installation_root;
 
   my @dirs = (
                File::Spec->catdir( $root, 'queued_for_deletion' ),

@@ -23,6 +23,7 @@ sub topics ( $class ) {
              commands => [
                      [ help => 'Show this help; use help all for every topic' ],
                      [ init => 'initialize/update the QBTL database' ],
+                     [ audit => "Reconcile the deletion and restoration queues" ],
                      [ local   => 'local scan and summary commands' ],
                      [ meta    => 'hash-centered metadata commands' ],
                      [ qbt     => 'qBittorrent API commands' ],

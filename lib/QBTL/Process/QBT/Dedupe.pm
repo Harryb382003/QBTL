@@ -14,6 +14,7 @@ use Bencode        qw( bdecode bencode );
 use Encode qw( decode encode FB_CROAK FB_DEFAULT );
 
 use QBTL::Local::Parser;
+use QBTL::DB::Queue;
 use QBTL::Process::Metadata;
 use QBTL::Process::WithDB;
 
@@ -402,14 +403,21 @@ sub _commit_delete_queue ( $self, %arg ) {
       next;
     }
 
-    if ( !move( $old_path, $target ) ) {
+    my $moved = eval {
+      $self->{audit}->move_into(
+        'queued_for_deletion', $old_path, $target,
+        hash => $entry->{hash}, reason => $entry->{kind},
+        keeper_path => $entry->{keeper_path},
+      );
+    };
+    if (!$moved) {
       push @problem,
           {
            which  => $entry->{which},
            path   => $old_path,
            hash   => $entry->{hash},
            target => $target,
-           error  => "move to queued_for_deletion failed: $!",
+           error  => "move to queued_for_deletion failed: $@",
           };
       next;
     }
@@ -1905,6 +1913,7 @@ sub _queue_duplicate_for_deletion ( $self, %arg ) {
             kind        => $kind,
             which       => $which,
             source_path => $old_path,
+            keeper_path => $arg{keeper_path},
             hash        => $stored->{hash} // $item->{hash} // '',
             basename    => $self->_torrent_metadata_base(
               {
@@ -2272,7 +2281,12 @@ sub _move_keeper_to_managed_dir ( $self, %arg ) {
     torrent => $keeper,
   );
 
-  if ( !move( $source, $target ) ) {
+  my $moved = $which eq 'queued_for_restoration'
+    ? eval { $self->{audit}->move_into($which, $source, $target,
+                 hash => $keeper->{hash}, reason => 'qbt_keeper') }
+    : move($source, $target);
+  if (!$moved) {
+    my $error = $which eq 'queued_for_restoration' ? $@ : "$!";
     return {
       ok      => 0,
       problem => {
@@ -2280,7 +2294,7 @@ sub _move_keeper_to_managed_dir ( $self, %arg ) {
         path   => $source,
         target => $target,
         hash   => $keeper->{hash},
-        error  => "move keeper failed: $!",
+        error  => "move keeper failed: $error",
       },
     };
   }
@@ -2292,7 +2306,9 @@ sub _move_keeper_to_managed_dir ( $self, %arg ) {
   );
 
   if ( !$updated->{ok} ) {
-    move( $target, $source );
+    if (move( $target, $source ) && $which eq 'queued_for_restoration') {
+      $self->{audit}->reconcile;
+    }
     return {
       ok      => 0,
       problem => {
@@ -2496,6 +2512,7 @@ sub _canonicalize_scanned_torrents ( $self, %arg ) {
         item  => {%{$row}, hash => $hash},
         which => 'global',
         kind  => 'global_duplicate_torrent_file',
+        keeper_path => $keeper->{path},
       );
 
       if ( !$queued->{ok} ) {
@@ -2535,6 +2552,13 @@ sub run ( $self, %arg ) {
       my $restoration_dir =
           $self->_managed_dir( $installation_root, $db, 'queued_for_restoration' );
       make_path( $restoration_dir ) if !-d $restoration_dir;
+
+      local $self->{audit} = QBTL::DB::Queue->new(
+        $installation_root || dirname($db->{db_path}) );
+      my $audit = $self->{audit}->reconcile;
+      for my $row (values %$audit) {
+        die $row->{error} if $row->{error};
+      }
 
       my $torrent_pool =
           $self->_torrent_pool_dir( $installation_root, $arg{torrent_pool}, $db );
