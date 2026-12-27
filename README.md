@@ -253,15 +253,25 @@ fails, QBTL warns on STDERR. A normal outage is not an error.
 
 ### Error reporting
 
-Local scans and refreshes append one JSON record per reported parser or
-storage error to logs/errors.log. The qbtl command also records exceptions
-that escape command execution. Read-only previews skip this reporting.
-Existing free-text entries and operational volume diagnostics can coexist
-with the new qbtl.error.v1 records. Keep these logs private, as paths and
-exception messages can include sensitive information.
+The runtime maintains two private logs under the installation root.
+Read-only previews do not write diagnostics. QBTL never edits its source.
 
-Known parser failures carry a numeric code. Unclassified errors include a
-signature, detail, source and line when available. The first occurrence
-produces a warning and the local scan summary counts repeats. Error
-reporting never edits application source. An error code alone does not
-authorize moving or deleting a file.
+* logs/errors.log contains one compact JSON occurrence (qbtl.error.v1)
+  before dispatch and a result (qbtl.handler.v1) with the same event_id
+  afterward. Count occurrences, not lines. A missing result means the
+  outcome was not recorded. Existing historical records remain readable.
+* DEV/errors.log contains indented JSON diagnostics for generic handling,
+  including failed specific handlers. It is created on demand even when
+  the developer tools are absent. Each object includes a suggested review
+  action, origin, reporting stack, runtime versions, available queue details
+  and Git revision when running from a checkout.
+
+Handler completion means the diagnostic or specific handler ran. Check the
+operation status and audit.db for the actual outcome. Logging never authorizes
+retries, moves or submissions. Failure to write diagnostics falls back to
+standard error. A secondary rollback failure retains the original cause.
+
+Keep both logs private. Request objects, HTTP bodies, environment variables
+and stack arguments are excluded. Filtering of free-form messages is best
+effort. Review paths, torrent names, hashes and other personal details before
+sharing an entry. Nothing is uploaded automatically.

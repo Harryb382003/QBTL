@@ -48,7 +48,7 @@ is_deeply error_run_summary(), [], 'per-run reset';
 QBTL::Process::Errors::report_fatal( "Usage: qbtl queue\n" );
 QBTL::Process::Errors::report_fatal( "unexpected fault at example.pm line 3.\n" );
 open my $in, '<:raw', "$root/logs/errors.log" or die $!;
-my @rows = map { JSON::PP->new->utf8->decode( $_ ) } <$in>;
+my @rows = grep { $_->{format} eq "qbtl.error.v1" } map { JSON::PP->new->utf8->decode( $_ ) } <$in>;
 is scalar @rows, 5, 'all occurrences including fatal, excluding usage';
 is $rows[0]{source}, $source, 'source preserved';
 is $rows[1]{line}, 527, 'line preserved';

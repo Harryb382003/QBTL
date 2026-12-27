@@ -26,4 +26,18 @@ for ( 1, 2 ) {
   is $rows->[0]{line}, 33, 'origin';
   is_deeply( QBTL::DEV::Errors->load( $dir ), $rows, "round trip" );
 }
+my $diagnostics = "$root/DEV/errors.log";
+my $rows = QBTL::DEV::Errors->scan( $diagnostics, $dir );
+is scalar @$rows, 2, 'pretty diagnostic stream';
+is $rows->[0]{count}, 2, 'grouped diagnostic occurrences';
+ok $rows->[0]{environment}{perl}, 'runtime details included';
+ok $rows->[0]{event_id}, 'primary log lookup';
+{
+  no warnings 'redefine';
+  local *QBTL::Process::Errors::_handler_problem_torrent = sub { die "handler broke\n" };
+  has_error( message => 'missing info dictionary', quiet => 1 );
+}
+$rows = QBTL::DEV::Errors->scan( $diagnostics, $dir );
+is scalar @$rows, 3, 'known errors with broken handlers included';
+ok scalar( grep { $_->{handler_error} } @$rows ), 'specific handler failure visible';
 done_testing;

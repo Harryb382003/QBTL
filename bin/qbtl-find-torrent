@@ -6,6 +6,18 @@ use lib "$FindBin::RealBin/../lib";
 use QBTL::Search::Spotlight;
 
 die "Usage: qbtl-find-torrent NAME\n" unless @ARGV == 1;
-for my $path ( QBTL::Search::Spotlight::torrent_candidates($ARGV[0]) ) {
-  print $path, "\0" or die "Cannot write result: $!\n";
+use QBTL::Process::Errors qw( report_error );
+my @found = eval { QBTL::Search::Spotlight::torrent_candidates( $ARGV[0] ) };
+if ( $@ ) {
+  my $failure = $@;
+  my $root = eval { require QBTL::Config; QBTL::Config->new->installation_root };
+  report_error( root => $root, message => "$failure", operation => 'Finder Spotlight search' );
+  die $failure;
+}
+for my $path ( @found ) {
+  print $path, "\0" or do {
+    my $failure = "Cannot write result: $!";
+    report_error( operation => 'Finder output', message => $failure );
+    die "$failure\n";
+  };
 }

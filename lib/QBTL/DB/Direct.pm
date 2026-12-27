@@ -1,6 +1,7 @@
 package QBTL::DB::Direct;
 use v5.40;
 use common::sense;
+use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 use utf8;
 use DBI;
@@ -168,7 +169,12 @@ sub batch ($class,$cfg,$dir,$batch,$apply=0) {
       $db->do('UPDATE direct_disposal SET finished=? WHERE task_id=?',undef,time,$id) unless $why;
       QBTL::DB::Execution::_batch_status($db);
     });
-    die "$why\n" if $why;
+    if ( $why ) {
+      report_error( message => $why, root => $cfg->installation_root, rethrow => 1,
+                    path => $r->{source_path}, category => 'duplicates', batch => $batch,
+                    task => $r->{task_number}, operation => 'direct disposal', operation_status => 'failed' );
+      die "$why\n";
+    }
   }
   return 0;
 }

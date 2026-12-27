@@ -2,6 +2,7 @@ package QBTL::DB::Execution;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 use Cwd ();
 use File::Compare qw( compare );
@@ -49,6 +50,7 @@ sub _add_state ($row, $live) {
 
 # Use a read-only handle so previews cannot initialize or migrate audit.db.
 sub preview_add ($class,$root,$scope,$id,$fetch) {
+  local $QBTL::Process::Errors::PREVIEW = 1;
   my $path = "$root/audit.db";
   die "No readable ADD queue\n" unless -f $path && !-l $path;
   my $db = DBI->connect("dbi:SQLite:dbname=$path",'','',
@@ -91,7 +93,20 @@ sub execute_add_task ($self,$id,$client,$db,$dbh) {
   my $why=QBTL::DB::Volumes::blocked($self,'add',$row);
   return $blocked->($why) if $why;
   my $hash = $row->{hash};
+  my $plan;
+  if ( defined $row->{add_batch_id} ) {
+    ( $plan ) = $self->{dbh}->selectrow_array(
+      'SELECT plan_id FROM add_batches WHERE add_batch_id=?', undef, $row->{add_batch_id} );
+  }
+  local $QBTL::Process::Errors::ROOT = $self->{root};
+  local %QBTL::Process::Errors::CONTEXT = (
+    %QBTL::Process::Errors::CONTEXT, category => 'add', plan => $plan, batch => $row->{add_batch_id},
+    task => $id, hash => $hash, path => $row->{source_path},
+  );
   my $live = eval { $client->live_inventory(hashes=>$hash) };
+  if ( $@ ) {
+    report_error( operation => 'ADD inventory', message => "$@" );
+  }
   return $blocked->('Live inventory unavailable or mismatched')
     if !defined $live || grep { $_ ne $hash } keys %$live;
   my ($state,$error) = _add_state($row,$live);
@@ -102,7 +117,10 @@ sub execute_add_task ($self,$id,$client,$db,$dbh) {
   return $blocked->('Repair save path missing') if $row->{purpose} eq 'repair' && !length($save // '');
   # Freeze the validated file for multipart upload. Do not reopen the path
   # after claiming the task or allow a missing file to become a URL add.
-  open my $fh,'<:raw',$row->{source_path} or return $blocked->('Source unreadable');
+  open my $fh,'<:raw',$row->{source_path} or do {
+    report_error( operation => 'ADD preflight', message => "Source unreadable: $!", errno => 0 + $! );
+    return $blocked->('Source unreadable');
+  };
   my $bytes = do { local $/; <$fh> };
   close $fh;
   return $blocked->('Source changed during preflight')
@@ -116,6 +134,8 @@ sub execute_add_task ($self,$id,$client,$db,$dbh) {
     undef,time,time,$save,$id);
   return $blocked->('Task no longer eligible') unless $claimed == 1;
   my $reply = eval { $client->api->submit_one_file($bytes,$save) };
+  my $submission_error = "$@";
+  my @verification_errors;
   # A rejected tracker merge may still repair missing metadata. Retry only
   # reads, never the POST, even after a timeout or an unexpected response.
   my $result;
@@ -123,6 +143,9 @@ sub execute_add_task ($self,$id,$client,$db,$dbh) {
     sleep $delay if $delay;
     $result = eval { $client->reconcile_add(db=>$db,dbh=>$dbh,hash=>$hash,
       context=>{action_result=>{ok=>$reply && $reply->{ok},result=>$reply}}) };
+    if ( $@ ) {
+      push @verification_errors, "$@";
+    }
     last if $result && $result->{confirmed};
   }
   my $done = $result && $result->{confirmed};
@@ -131,6 +154,19 @@ sub execute_add_task ($self,$id,$client,$db,$dbh) {
              : !$result->{ok} ? 'Metadata confirmed, secondary refresh incomplete' : undef;
   $audit->do(q{UPDATE add_queue SET status=?,reason=?,finished_on=?,http_code=?
                WHERE id=? AND status='running'},undef,$status,$reason,time,$reply ? $reply->{code} : undef,$id);
+  # Report only after persisting the verified outcome. Never resubmit here.
+  if ( $submission_error || !$reply || !$reply->{ok} || ( $reply->{body} // '' ) =~ /^Fails\./ ) {
+    report_error( operation => 'ADD submission', operation_status => $status,
+                  condition => $done ? 'confirmed_add' : undef,
+                  message => $submission_error || 'ADD response did not confirm acceptance',
+                  http_code => $reply ? $reply->{code} : undef );
+  }
+  for my $failure ( @verification_errors ) {
+    report_error( operation => 'ADD reconciliation', operation_status => $status, message => $failure );
+  }
+  if ( !$done || !$result->{ok} ) {
+    report_error( operation => 'ADD verification', operation_status => $status, message => $reason );
+  }
   return {ok=>$done,message=>join(' ',grep { defined } $status,$reason)};
 }
 
@@ -694,6 +730,12 @@ sub execute_duplicate ($self,$config,$number,$batch=undef) {
       WHERE d.kind='move' AND d.task=execution_queue.id AND d.task<=o.move_until)},
     undef,time,@$op{qw(id task_number batch_id fingerprint keeper_fingerprint source_path destination_path keeper_path)});
   return (1,'Task changed before claim') unless $claimed == 1;
+  local %QBTL::Process::Errors::CONTEXT = (
+    %QBTL::Process::Errors::CONTEXT, category => 'duplicates', task => $number,
+    plan => $op->{plan_id}, batch => $op->{batch_number}, hash => $op->{hash},
+    path => $op->{source_path}, size => $op->{size}, keeper_path => $op->{keeper_path},
+    destination_path => $op->{destination_path}, torrent_name => $op->{torrent_name},
+  );
   my $ok = eval {
     QBTL::DB::Queue->new($self->{root})->move_into('queued_for_deletion',
       @$op{qw(source_path destination_path)},duplicate=>$op,
@@ -706,6 +748,10 @@ sub execute_duplicate ($self,$config,$number,$batch=undef) {
       undef,$ok ? 'completed' : 'failed',$error,$op->{id});
     _batch_status($db);
   });
+  if ( !$ok ) {
+    report_error( root => $self->{root}, message => $error, operation => 'duplicate relocation',
+                  operation_status => 'failed' );
+  }
   return $ok ? (0,"completed, moved to $op->{destination_path}") : (1,$error);
 }
 
@@ -785,8 +831,13 @@ sub _identity_guard ($self,$op,$pool,$conflict) {
 }
 
 sub _assess ($self,$rows,$reserve,$fetch) {
-  my $live = $fetch && grep({ $_->{action} eq 'restoration' } @$rows)
-    ? eval { $fetch->() } : undef;
+  my $live;
+  if ( $fetch && grep { $_->{action} eq 'restoration' } @$rows ) {
+    $live = eval { $fetch->() };
+    if ( $@ ) {
+      report_error( root => $self->{root}, operation => 'check restoration', message => "$@" );
+    }
+  }
   my %restoring;
   my $parser = QBTL::Local::Parser->new;
   my $space = QBTL::Process::Preflight->summarize($rows, $reserve);

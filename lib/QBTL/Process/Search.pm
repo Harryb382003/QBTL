@@ -2,6 +2,7 @@ package QBTL::Process::Search;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 
 use QBTL::Process::WithDB;
@@ -146,6 +147,10 @@ sub _store_qbt_backup_torrent ( $self, $db, $dbh, $path ) {
 
   my $parse = QBTL::Local::Parser->new->parse_file($path);
 
+  if ( !$parse->{ok} ) {
+    report_error( message => $parse->{problem} // 'Backup metadata parse failure',
+                  operation => 'search backup', path => $path );
+  }
   my $parse_result = $db->update_local_torrent_parse(
     $dbh,
     {

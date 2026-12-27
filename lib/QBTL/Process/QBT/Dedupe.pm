@@ -2,6 +2,7 @@ package QBTL::Process::QBT::Dedupe;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::Errors ();
 use feature qw( signatures );
 
 use File::Basename qw( basename dirname );
@@ -484,7 +485,9 @@ sub _commit_delete_queue ( $self, %arg ) {
 
   if ( !$ok ) {
     my $error = $@ || 'unknown delete queue DB transaction error';
-    eval { $dbh->rollback if $started_txn };
+    if ( $started_txn ) {
+      QBTL::Process::Errors::rollback( $dbh, $error );
+    }
     die $error;
   }
 
@@ -1346,7 +1349,9 @@ Downloaded_torrents;'
 
   if ( !$ok ) {
     my $error = $@ || 'unknown completed-to-downloaded DB transaction error';
-    eval { $dbh->rollback if $started_txn };
+    if ( $started_txn ) {
+      QBTL::Process::Errors::rollback( $dbh, $error );
+    }
     die $error;
   }
 
@@ -1474,7 +1479,9 @@ my $ok = eval {
 
 if ( !$ok ) {
   my $error = $@ || 'unknown export bucket store transaction error';
-  eval { $dbh->rollback if !$dbh->{AutoCommit} };
+  if ( !$dbh->{AutoCommit} ) {
+    QBTL::Process::Errors::rollback( $dbh, $error );
+  }
   die $error;
 }
 
@@ -1635,7 +1642,9 @@ for my $plan (@planned) {
 
   if ( !$ok ) {
     my $error = $@ || 'unknown keeper state transaction error';
-    eval { $dbh->rollback if $started_txn };
+    if ( $started_txn ) {
+      QBTL::Process::Errors::rollback( $dbh, $error );
+    }
     die $error;
   }
 

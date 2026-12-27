@@ -2,6 +2,7 @@ package QBTL::Process::Metadata;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 
 use File::Spec;
@@ -168,6 +169,9 @@ sub infill_known_exports ( $self, %arg ) {
         my $decoded = $parser->parse_file($path);
 
         if ( !$decoded->{ok} ) {
+          report_error( message => $decoded->{problem} // 'Metadata parse failed',
+                        source => $decoded->{problem_source}, line => $decoded->{problem_line},
+                        path => $path, hash => $hash, operation => 'metadata infill' );
           push @problem,
               {
                which         => $which,
@@ -244,7 +248,9 @@ sub infill_known_exports ( $self, %arg ) {
 
   if ( !$ok ) {
     my $error = $@ || 'unknown metadata infill transaction error';
-    eval { $dbh->rollback if $started_txn };
+    if ( $started_txn ) {
+      QBTL::Process::Errors::rollback( $dbh, $error );
+    }
     die $error;
   }
 

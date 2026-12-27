@@ -24,6 +24,8 @@ use QBTL::App;
 my $tmp = tempdir(CLEANUP=>1);
 my $root = "$tmp/QBTL";
 my $src = "$tmp/source";
+local $QBTL::Process::Errors::ROOT = $root;
+local $ENV{QBTL_LOG_DIR} = "$root/logs";
 make_path($root,$src);
 my $path = "$src/Example.torrent";
 sub write_file ($file,$body) {

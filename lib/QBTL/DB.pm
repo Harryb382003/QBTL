@@ -2,6 +2,7 @@ package QBTL::DB;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 
 use DBI;
@@ -166,7 +167,7 @@ sub migrate ( $self, $dbh ) {
     } or do {
       my $error = $@ || 'unknown migration error';
 
-      eval { $dbh->rollback };
+      QBTL::Process::Errors::rollback( $dbh, $error );
 
       die "migration failed for $file: $error";
     };
@@ -325,7 +326,9 @@ sub _in_transaction ( $self, $dbh, $code ) {
 
   if ( $@ ) {
     my $error = $@;
-    eval { $dbh->rollback } if $started;
+    if ( $started ) {
+      QBTL::Process::Errors::rollback( $dbh, $error );
+    }
     die $error;
   }
 
@@ -585,6 +588,8 @@ sub S_API_torrents_refresh ( $self, %arg ) {
   my $method = $arg{method};
 
   my $reject = sub ( $error, %extra ) {
+    report_error( message => $error, operation => 'store API refresh', hash => $extra{hash},
+                  operation_status => 'rejected' );
     warn "$error\n";
 
     return {
@@ -893,7 +898,9 @@ SQL
   my $error = $@;
 
   if ( $error ) {
-    eval { $dbh->rollback if $owns_transaction && !$dbh->{AutoCommit}; };
+    if ( $owns_transaction && !$dbh->{AutoCommit} ) {
+      QBTL::Process::Errors::rollback( $dbh, $error );
+    }
     die $error;
   }
 
@@ -1100,7 +1107,9 @@ sub installation_prime ( $self, $dbh, %arg ) {
 
   if ( !$result ) {
     my $error = $@ || 'installation prime failed';
-    eval { $dbh->rollback if $owns_transaction && !$dbh->{AutoCommit}; };
+    if ( $owns_transaction && !$dbh->{AutoCommit} ) {
+      QBTL::Process::Errors::rollback( $dbh, $error );
+    }
     die $error;
   }
 

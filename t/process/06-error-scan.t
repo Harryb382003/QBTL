@@ -21,6 +21,9 @@ for my $n ( 1, 2 ) {
   print {$file} "unique$n";
   close $file;
 }
+# This scan fixture has no qBittorrent server. Exercise parser reporting
+# without issuing network requests or generating transport events.
+$app->local->{live_inventory} = sub { return {} };
 my @warnings;
 local $SIG{__WARN__} = sub { push @warnings, @_ };
 {
@@ -39,6 +42,6 @@ is scalar( grep { /unexpected fixture failure/ } @warnings ), 2, 'warn once per 
 my $result = $app->local->scan( path => $src );
 is $result->{parse_problem_summary}[0]{error_code}, 1001, 'parser code reaches scan summary';
 open my $in, '<', "$root/logs/errors.log" or die $!;
-my @events = <$in>;
+my @events = grep { /"format":"qbtl.error.v1"/ } <$in>;
 is scalar @events, 6, 'both known and unclassified occurrences recorded';
 done_testing;

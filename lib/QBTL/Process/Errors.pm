@@ -5,10 +5,8 @@ use common::sense;
 use feature qw( signatures );
 
 use Exporter qw( import );
-use Fcntl    qw( :flock );
+use QBTL::Process::Diagnostics ();
 use File::Basename qw(dirname);
-use JSON::PP ();
-use Encode qw(encode_utf8);
 
 # 1000–1099  local torrent parsing
 # 1100–1199  local fastresume parsing
@@ -23,6 +21,7 @@ our @EXPORT_OK = qw(
 
     begin_error_run
     has_error
+    report_error
     error_run_summary
 );
 
@@ -34,12 +33,12 @@ my @ERRORS = (
                {
                 code    => ERR_TORRENT_BDECODE_FAILED,
                 match   => qr/\Abdecode failed\b/,
-                handler => \&_handler_problem_torrent,
+                handler => '_handler_problem_torrent',
                },
                {
                 code    => ERR_TORRENT_INFO_MISSING,
                 match   => qr/\Amissing info dictionary\b/,
-                handler => \&_handler_problem_torrent,
+                handler => '_handler_problem_torrent',
                }, );
 
 my %SEEN_THIS_RUN;
@@ -54,61 +53,51 @@ sub report_fatal ( $failure ) {
   if ( $failure =~ /\A(?:Usage:|Unknown (?:command|option|plan|batch|ADD task|holding batch)\b|Expected (?:direct review|duplicate task)|Unexpected (?:arguments|preview arguments))/ ) {
     return;
   }
-  return has_error( message => "$failure", source => 'qbtl', quiet => 1 );
+  my $condition;
+  if ( $failure =~ /\A(?:Invalid (?:relocation option|minimum_free_space)|max_batch_size must|minimum_free_percent must)/ ) {
+    $condition = 'configuration';
+  } elsif ( $failure =~ /\ACancelled\s*\z/ ) {
+    $condition = 'cancelled';
+  }
+  return has_error( message => "$failure", source => 'qbtl', quiet => 1, condition => $condition );
 }
 
-# Operational errors are already understood. Keep their human-readable log.
-sub log_volume_error (%arg) {
+our ( $ROOT, $PREVIEW, $BUSY, %CONTEXT );
+my %operational = (
+  volume => 2100, qbt_unavailable => 4000, audit_deferred => 6200,
+  confirmed_add => 4200, configuration => 7000, cancelled => 6000,
+);
+sub log_volume_error ( %arg ) {
   $reported_failure = _one_line( $arg{exception} );
-  my $dir = "$arg{root}/logs";
-  if ( !-d $dir && !mkdir( $dir, 0700 ) && !-d $dir ) {
-    die "Cannot create $dir: $!\n";
+  my $result = report_error( %arg, condition => 'volume', operation => 'volume synchronization' );
+  if ( !$result->{logged} && !$PREVIEW ) {
+    die "volume logging failed\n";
   }
-  for my $key (qw(message path)) {
-    $arg{$key} =~ s/\R+/ /g;
-    if ( utf8::is_utf8( $arg{$key} ) ) {
-      $arg{$key} = encode_utf8( $arg{$key} );
-    }
-  }
-  _append_error_log(%arg,file=>"$dir/errors.log");
 }
 
-sub _append_error_log ( %arg ) {
-  my $message = $arg{message};
-
-  return if !defined $message || $message eq '';
-
-  my $file = $arg{file} // _error_log_file();
-  return if !defined $file || $file eq '';
-
-  my $dir = dirname( $file );
-  if ( !-d $dir && !mkdir( $dir, 0700 ) && !-d $dir ) {
-    warn "could not create log directory $dir: $!\n";
-    return;
+# A failed rollback is a separate fault. Preserve the original exception
+# and let the transaction owner decide whether to abort or continue.
+sub rollback ( $dbh, $primary ) {
+  my $ok = eval { $dbh->rollback or die "Rollback returned false"; 1 };
+  if ( !$ok ) {
+    my $secondary = "$@";
+    report_error( operation => 'rollback', message => $secondary, cause => "$primary",
+                  signature => 'Database rollback failed', operation_status => 'failed' );
   }
-  my $fh;
-  if ( !sysopen( $fh, $file, Fcntl::O_WRONLY() | Fcntl::O_APPEND() | Fcntl::O_CREAT(), 0600 ) ) {
-    warn "could not append error log $file: $!\n";
-    return;
+  return $ok;
+}
+
+sub _handler_operational ( %arg ) {
+  # The caller owns recovery. Acknowledging an expected condition authorizes nothing.
+  return { action => 'record_only' };
+}
+
+sub report_error ( %arg ) {
+  if ( $arg{rethrow} ) {
+    $reported_failure = _one_line( $arg{message} );
   }
-
-  flock( $fh, LOCK_EX ) or do {
-    warn "could not lock error log $file: $!\n";
-    close $fh;
-    return;
-  };
-
-  my $entry;
-  if ( $arg{event} ) {
-    $entry = JSON::PP->new->utf8->canonical->encode( $arg{event} ) . "\n";
-  } else {
-    my $path = $arg{path} // '<no path>';
-    $entry = "\n" . localtime() . "\n$message\npath: $path\n";
-  }
-  print {$fh} $entry or warn "could not write error log $file: $!\n";
-  close $fh or warn "could not close error log $file: $!\n";
-
-  return;
+  my ( $pkg, $file, $line ) = caller;
+  return has_error( quiet => 1, source => $file, line => $line, %arg );
 }
 
 sub begin_error_run () {
@@ -124,19 +113,6 @@ sub _classify ( $message ) {
   }
 
   return;
-}
-
-sub _error_log_file () {
-  my $log_dir = $ENV{QBTL_LOG_DIR};
-
-  if ( !defined $log_dir || $log_dir eq '' ) {
-    my $home = $ENV{HOME} // '';
-    return if $home eq '';
-
-    $log_dir = "$home/QBTL/logs";
-  }
-
-  return "$log_dir/errors.log";
 }
 
 sub error_run_summary () {
@@ -175,67 +151,113 @@ sub _handler_problem_torrent ( %arg ) {
           squelchable   => 1,};
 }
 
+sub _log ( $file, $event ) {
+  my $ok = eval { QBTL::Process::Diagnostics::append_record( $file, $event ) };
+  if ( !$ok ) {
+    _fallback( $event->{event_id}, $@ || 'log write failed' );
+  }
+  return $ok ? 1 : 0;
+}
+
+sub _fallback ( $id, $reason ) {
+  my $safe = QBTL::Process::Diagnostics::clean( $reason );
+  eval { warn "QBTL event $id: $safe\n"; 1 } or print STDERR "QBTL event $id: $safe\n";
+}
+
 sub has_error ( %arg ) {
+  local ( $@, $!, $? );
+  if ( $BUSY ) {
+    die "Recursive error handler invocation\n";
+  }
+  local $BUSY = 1;
+  $arg{path} //= $CONTEXT{path};
   my $message = _one_line( $arg{message} );
-  if ( $message eq '' ) {
+  if ( !length $message ) {
     return { has_error => 0, known => 0, handled => 0 };
   }
-
-  my ( $source, $line ) = _exception_origin( $message, $arg{source}, $arg{line} );
+  my ( $pkg, $file, $where ) = caller;
+  my $fallback_line = exists $arg{line} || defined $arg{source} ? $arg{line} : $where;
+  my ( $source, $line ) = _exception_origin( $message, $arg{source} // $file, $fallback_line );
   my $known = _classify( $message );
+  if ( defined $arg{condition} && exists $operational{$arg{condition}} ) {
+    $known = { code => $operational{$arg{condition}}, handler => '_handler_operational' };
+  }
   my ( $signature, $detail ) = _unhandled_identity( $message, $arg{path}, $source, $line );
-
-  # Record each occurrence, even when subsequent console warnings are suppressed.
-  # A logging failure must never replace the exception being reported.
+  $signature = $arg{signature} // $signature;
+  for ( $message, $source, $signature, $detail ) {
+    $_ = QBTL::Process::Diagnostics::clean( $_ );
+  }
+  if ( defined $arg{path} && length $arg{path} ) {
+    my $path = QBTL::Process::Diagnostics::clean( $arg{path} );
+    $signature =~ s/\Q$path\E/<path>/g;
+  }
+  my $logdir = $ENV{QBTL_LOG_DIR};
+  my $root = $arg{root} // $ROOT;
+  if ( !defined $root ) {
+    $root = $logdir ? ( $logdir =~ m{/logs/?$} ? dirname($logdir) : $logdir ) : "$ENV{HOME}/QBTL";
+  }
+  my $primary = $arg{file} // ( $arg{root} || !$logdir ? "$root/logs/errors.log" : "$logdir/errors.log" );
+  my $id = QBTL::Process::Diagnostics::event_id();
+  if ( !defined $arg{operation_status} && !defined $CONTEXT{operation_status} ) {
+    $arg{operation_status} = 'unspecified';
+  }
   my $event = {
-    format => 'qbtl.error.v1', timestamp => time, message => $message,
-    source => $source, line => $line, path => $arg{path},
+    format => 'qbtl.error.v1', timestamp => time, event_id => $id,
+    condition => $arg{condition},
+    message => $message, source => $source, line => $line,
+    path => QBTL::Process::Diagnostics::clean( $arg{path} ),
     signature => $signature, detail => $detail,
+    context => QBTL::Process::Diagnostics::context( %CONTEXT, %arg ),
     classification => $known ? 'known' : 'unclassified',
     code => $known ? $known->{code} : undef,
+    handler => $known ? __PACKAGE__ . '::' . $known->{handler} : 'QBTL::Process::Diagnostics::diagnose',
+    dispatch => $known ? 'specific' : 'generic',
   };
-  eval { _append_error_log( %arg, message => $message, event => $event ); 1 }
-    or warn "Could not record error: $@";
-
+  if ( $PREVIEW ) {
+    return { %$event, has_error => 1, handled => 0, logged => 0, known => $known ? 1 : 0 };
+  }
+  # Persist before dispatch. A missing result means execution was interrupted.
+  my $logged = _log( $primary, $event );
+  my $result;
   if ( $known ) {
-    my $handled = $known->{handler}->( %arg, message => $message );
-
-    return {
-            has_error => 1,
-            known     => 1,
-            handled   => 1,
-            code      => $known->{code},
-            message   => $message,
-            %{$handled // {}},};
+    my $ok = eval {
+      my $handler = __PACKAGE__->can( $known->{handler} );
+      $result = $handler->( %arg, message => $message );
+      die "Invalid handler result\n" unless ref $result eq 'HASH';
+      1;
+    };
+    if ( !$ok ) {
+      $event->{handler_error} = QBTL::Process::Diagnostics::clean( "$@" );
+      $event->{failed_handler} = $event->{handler};
+      $event->{handler} = 'QBTL::Process::Diagnostics::diagnose';
+      $event->{dispatch} = 'generic';
+      $result = undef;
+    }
   }
-
-  my $seen = $SEEN_THIS_RUN{$signature} //= {
-                                             count   => 0,
-                                             message => $detail,
-                                             source  => $source,
-                                             line    => $line,
-                                             path    => $arg{path},};
-
-  $seen->{count}++;
-
-  if ( $seen->{count} == 1 && !$arg{quiet} ) {
-    my $subject =
-        defined $arg{path} && $arg{path} ne ''
-        ? $arg{path}
-        : ( $arg{source} // 'QBTL' );
-
-    warn "$subject failed: $message\n";
+  my $handled = 1;
+  if ( !$result ) {
+    my $seen = $SEEN_THIS_RUN{$signature} //= {
+      count => 0, message => $detail, source => $source, line => $line, path => $event->{path},
+    };
+    ++$seen->{count};
+    $result = { first => $seen->{count} == 1 ? 1 : 0, count => $seen->{count} };
+    $handled = eval { QBTL::Process::Diagnostics::diagnose( $root, $event ) } ? 1 : 0;
+    if ( !$handled ) {
+      _fallback( $id, "diagnostics failed for $message: $@" );
+    }
+    if ( $handled && $result->{first} && !$arg{quiet} ) {
+      my $subject = $event->{path} // $source;
+      eval { warn "$subject failed: $message\n"; 1 }
+        or _fallback( $id, "warning failed: $message" );
+    }
   }
-
-  return {
-          has_error => 1,
-          known     => 0,
-          handled   => 0,
-          code      => undef,
-          message   => $message,
-          signature => $signature,
-          first     => $seen->{count} == 1 ? 1 : 0,
-          count     => $seen->{count},};
+  $event->{handler_status} = $handled ? 'completed' : 'failed';
+  my $finished = _log( $primary, {
+    format => 'qbtl.handler.v1', timestamp => time,
+    map { $_ => $event->{$_} } qw(event_id handler dispatch handler_status failed_handler handler_error)
+  } );
+  return { %$event, %$result, has_error => 1, known => $known ? 1 : 0,
+           handled => $handled, logged => $logged && $finished ? 1 : 0 };
 }
 
 sub _one_line ( $value ) {

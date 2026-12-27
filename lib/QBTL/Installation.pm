@@ -2,6 +2,7 @@ package QBTL::Installation;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 
 use File::Spec;
@@ -94,6 +95,8 @@ sub exit_check ($self) {
         ? $difference->{db_value}
         : '<undef>';
 
+    report_error( root => $self->config->installation_root, condition => 'configuration',
+                  operation => 'installation check', message => "Configuration mismatch for $difference->{key}" );
     warn "installation/config mismatch for $difference->{key}: "
        . ".qbtlrc=$config db=$db\n";
   }

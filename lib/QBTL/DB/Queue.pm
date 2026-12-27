@@ -2,6 +2,7 @@ package QBTL::DB::Queue;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 use DBI;
 use Digest::MD5;
@@ -154,7 +155,13 @@ sub move_into ( $self, $queue, $source, $target, %arg ) {
     $row->{fingerprint} = _fingerprint($target);
     $self->_store($queue, $row);
     1;
-  } or warn "Audit finalization deferred: $@";
+  } or do {
+    my $failure = $@;
+    report_error( root => $self->{root}, condition => 'audit_deferred',
+                  operation => 'finalize queue audit', operation_status => 'moved',
+                  path => $source, destination_path => $target, message => "$failure" );
+    warn "Audit finalization deferred: $failure";
+  };
   return 1;
 }
 
@@ -222,7 +229,9 @@ sub reconcile ($self,%options) {
       1;
     } or do {
       my $error = $@;
-      $dbh->rollback unless $dbh->{AutoCommit};
+      if ( !$dbh->{AutoCommit} && !QBTL::Process::Errors::rollback( $dbh, $error ) ) {
+        die $error;
+      }
       $report{$queue} = { error => $error };
     };
   }

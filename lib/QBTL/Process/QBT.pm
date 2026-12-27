@@ -2,6 +2,7 @@ package QBTL::Process::QBT;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 
 use JSON::PP       qw( decode_json encode_json );
@@ -26,11 +27,10 @@ sub _decode_preferences ( $self, $result ) {
 
   my $body = $result->{body} // '';
 
-  return {} if !length $body;
-
   my $preferences = eval { decode_json( $body ) };
 
   if ( $@ || ref( $preferences ) ne 'HASH' ) {
+    report_error( operation => '_decode_preferences', message => 'Invalid qBittorrent JSON response, expected HASH' );
     return {};
   }
 
@@ -42,15 +42,24 @@ sub _decode_object ( $self, $result ) {
 
   my $body = $result->{body} // '';
 
-  return {} if !length $body;
-
   my $object = eval { decode_json( $body ) };
 
   if ( $@ || ref( $object ) ne 'HASH' ) {
+    report_error( operation => '_decode_object', message => 'Invalid qBittorrent JSON response, expected HASH' );
     return {};
   }
 
   return $object;
+}
+
+# Wait until any authentication retry is resolved. Only retain the
+# endpoint name and HTTP code. The body and request may contain secrets.
+sub _report_request ( $result, $operation, $hash = undef ) {
+  return if $result->{ok};
+  my $offline = ( $result->{status} // '' ) eq 'qbt_unavailable';
+  report_error( operation => $operation, hash => $hash, http_code => $result->{code},
+                message => $offline ? 'qBittorrent unavailable' : 'qBittorrent request failed',
+                condition => $offline ? 'qbt_unavailable' : undef );
 }
 
 sub _API_torrents_fetch ( $self, $method, %arg ) {
@@ -112,6 +121,7 @@ sub _API_torrents_fetch ( $self, $method, %arg ) {
     $retried = 1;
   }
 
+  _report_request( $result, "torrents/$method", $hash );
   my $payload = $method eq 'properties'
       ? $self->_decode_object( $result )
       : $self->_decode_info_rows( $result );
@@ -155,7 +165,10 @@ sub live_inventory ($self,%params) {
   }
   my %live;
   for my $row (@$rows) {
-    return undef unless ref($row) eq 'HASH' && ($row->{hash} // '') =~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/i;
+    if ( ref($row) ne 'HASH' || ($row->{hash} // '') !~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/i ) {
+      report_error( operation => 'live inventory', message => 'Invalid inventory row or infohash' );
+      return undef;
+    }
     $live{lc $row->{hash}} = {total_size=>$row->{total_size},save_path=>$row->{save_path}};
   }
   return \%live;
@@ -189,6 +202,8 @@ sub refresh_API_torrents_metadata ( $self, %arg ) {
   my $dbh = $arg{dbh};
 
   my $reject = sub ( $error ) {
+    report_error( operation => 'refresh qBittorrent metadata', operation_status => 'rejected',
+                  message => $error, hash => $arg{info_params}{hashes} );
     warn "$error\n";
     return {
             ok                 => 0,
@@ -404,6 +419,7 @@ sub log_main ( $self, %params ) {
 
     $result = $self->{api}->execute_request( $request );
 
+    _report_request( $result, 'qbt_log_main' );
     return {
             ok      => $result->{ok} ? 1 : 0,
             action  => 'qbt_log_main',
@@ -413,6 +429,7 @@ sub log_main ( $self, %params ) {
             retried => 1,};
   }
 
+  _report_request( $result, 'qbt_log_main' );
   return {
           ok      => $result->{ok} ? 1 : 0,
           action  => 'qbt_log_main',
@@ -427,6 +444,7 @@ sub login ( $self, %arg ) {
   my $request = $self->{api}->login( $username, $password );
   my $result  = $self->{api}->execute_request( $request );
 
+  _report_request( $result, 'qbt_login' );
   return {
           ok      => $result->{ok} ? 1 : 0,
           action  => 'qbt_login',
@@ -456,6 +474,7 @@ sub preferences ( $self ) {
     $retried = 1;
   }
 
+  _report_request( $result, 'preferences' );
   my $preferences = $self->_decode_preferences( $result );
 
   my $response = {
@@ -491,6 +510,9 @@ sub with_qbt_log_context ( $self, %arg ) {
 
   my $action_result = eval { $code->() };
   my $action_error  = $@;
+  if ( $action_error ) {
+    report_error( operation => 'qBittorrent action', message => "$action_error" );
+  }
 
   my %log_params = (
                      normal   => 1,
@@ -529,6 +551,9 @@ sub add ($self,%arg) {
   return $target unless $target->{ok};
   my $hash = lc $target->{hash};
   my $live = eval { $self->live_inventory(hashes=>$hash) };
+  if ( $@ ) {
+    report_error( operation => 'ADD discovery', message => "$@", hash => $hash );
+  }
   return {ok=>0,problems=>[{error=>'Cannot determine ADD purpose while offline'}]}
     unless defined $live && !grep { $_ ne $hash } keys %$live;
   my $current = $live->{$hash};
@@ -877,6 +902,7 @@ sub version ( $self ) {
     $retried = 1;
   }
 
+  _report_request( $result, 'qbt_version' );
   my $response = {
                   ok      => $result->{ok} ? 1 : 0,
                   action  => 'qbt_version',
@@ -923,11 +949,10 @@ sub _decode_log_entries ( $self, $result ) {
 
   my $body = $result->{body} // '';
 
-  return [] if !length $body;
-
   my $rows = eval { JSON::PP->new->utf8(!utf8::is_utf8($body))->decode($body) };
 
   if ( $@ || ref( $rows ) ne 'ARRAY' ) {
+    report_error( operation => '_decode_log_entries', message => 'Invalid qBittorrent JSON response, expected ARRAY' );
     return [];
   }
 
@@ -954,11 +979,10 @@ sub _decode_info_rows ( $self, $result ) {
 
   my $body = $result->{body} // '';
 
-  return [] if !length $body;
-
   my $rows = eval { JSON::PP->new->utf8(!utf8::is_utf8($body))->decode($body) };
 
   if ( $@ || ref( $rows ) ne 'ARRAY' ) {
+    report_error( operation => '_decode_info_rows', message => 'Invalid qBittorrent JSON response, expected ARRAY' );
     return [];
   }
 

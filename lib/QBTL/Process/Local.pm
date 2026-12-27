@@ -19,6 +19,7 @@ use QBTL::Process::Errors qw(
     ERR_TORRENT_BDECODE_FAILED
     begin_error_run
     has_error
+    report_error
     error_run_summary
 );
 
@@ -78,6 +79,8 @@ sub scan ( $self, %arg ) {
 sub _scan_common ( $self, %arg ) {
   begin_error_run();
   my $root = $self->{install_root} // File::Basename::dirname( $self->{db_path} );
+  local $QBTL::Process::Errors::ROOT = $root;
+  local $QBTL::Process::Errors::PREVIEW = $arg{dry_run} || $QBTL::Process::Errors::PREVIEW;
   local $ENV{QBTL_LOG_DIR} = $ENV{QBTL_LOG_DIR} || "$root/logs";
   my $started      = time;
   my $threshold    = $arg{threshold} // 20;
@@ -85,6 +88,9 @@ sub _scan_common ( $self, %arg ) {
   my $scan = $arg{cached} ? {ok=>1} : $self->scanner->scan_torrents(path=>$arg{path});
 
   if ( !$scan->{ok} ) {
+    for my $problem ( @{ $scan->{problems} // [] } ) {
+      report_error( operation => 'discovery', path => $arg{path}, message => $problem );
+    }
     return {
             ok               => 0,
             action           => $refresh_only ? 'local_refresh' : 'local_scan',
@@ -324,6 +330,7 @@ sub _store_fastresume_path ( $self, %arg ) {
   my @stat     = stat( $path );
 
   if ( !@stat ) {
+    report_error( message => "stat failed for $path: $!", path => $path, errno => 0 + $! );
     push @$problem, "stat failed for $path: $!";
     return {stored => 0, parsed => 0, parse_problem => 0,};
   }

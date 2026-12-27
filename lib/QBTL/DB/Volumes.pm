@@ -162,7 +162,9 @@ sub _upgrade ($db,$root) {
       1;
     } or do {
       my $error=$@;
-      $db->rollback unless $db->{AutoCommit};
+      if ( !$db->{AutoCommit} && !QBTL::Process::Errors::rollback( $db, $error ) ) {
+        die $error;
+      }
       push @errors,$error;
     };
   }
@@ -307,7 +309,13 @@ sub sync ($queue,$map,$register_only=0) {
     }
   });
   return if $register_only;
-  eval { _write_reference($queue); 1 } or warn "Volume reference update skipped: $@";
+  eval { _write_reference($queue); 1 } or do {
+    my $failure = "$@";
+    QBTL::Process::Errors::report_error(
+      root => $queue->{root}, message => $failure, operation => 'update volume reference',
+    );
+    warn "Volume reference update skipped: $failure";
+  };
 
 }
 

@@ -13,6 +13,8 @@ use QBTL::Process::Errors qw( begin_error_run );
 # implement expected recovery and must never trigger a global die hook.
 begin_error_run();
 my $app;
+local $QBTL::Process::Errors::CONTEXT{command} =
+  QBTL::Process::Diagnostics::command( @ARGV );
 my $status = eval {
   $app = QBTL::App->new;
   $app->run_cli( @ARGV );
@@ -21,6 +23,9 @@ if ( my $failure = $@ ) {
   my $child_status = $?;
   my $errno = 0 + $!;
   my $root = eval { $app->{config}->installation_root };
+  local $QBTL::Process::Errors::ROOT = $root;
+  local $QBTL::Process::Errors::CONTEXT{errno} = $errno;
+  local $QBTL::Process::Errors::CONTEXT{child_status} = $child_status;
   local $ENV{QBTL_LOG_DIR} = $ENV{QBTL_LOG_DIR} || ( $root ? "$root/logs" : '' );
   # Explicit usage errors and read-only previews should not generate TODOs.
   if ( !grep { $_ eq '--dry-run' } @ARGV ) {

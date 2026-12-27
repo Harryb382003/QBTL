@@ -25,3 +25,4 @@ script/qbtl-rss-refresh-mismatch-sample
 script/run.w.nytprof.sh
 
 /DEV/generated/
+/DEV/errors.log

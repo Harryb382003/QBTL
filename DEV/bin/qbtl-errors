@@ -10,8 +10,16 @@ my $usage = "Usage: qbtl-errors scan [errors.log] | list | show NUMBER\n";
 my $dir = "$RealBin/../generated";
 my $cmd = shift // die $usage;
 if ( $cmd eq 'scan' && @ARGV <= 1 ) {
-  my $logs = $ENV{QBTL_LOG_DIR} || "$ENV{HOME}/QBTL/logs";
-  my $rows = QBTL::DEV::Errors->scan( $ARGV[0] // "$logs/errors.log", $dir );
+  my $log = $ARGV[0];
+  if ( !defined $log ) {
+    require lib;
+    lib->import( "$RealBin/../../lib" );
+    require QBTL::Config;
+    my $root = QBTL::Config->new->installation_root;
+    my $logs = $ENV{QBTL_LOG_DIR} || "$root/logs";
+    $log = -f "$root/DEV/errors.log" ? "$root/DEV/errors.log" : "$logs/errors.log";
+  }
+  my $rows = QBTL::DEV::Errors->scan( $log, $dir );
   say scalar( @$rows ) . " unique TODOs in DEV/generated/unhandled_errors.json";
   exit 0;
 }

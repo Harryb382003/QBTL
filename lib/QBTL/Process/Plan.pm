@@ -2,6 +2,7 @@ package QBTL::Process::Plan;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 use Cwd qw( abs_path );
 use Digest::MD5;
@@ -92,7 +93,12 @@ sub _identify ($self, $path, $cache) {
 
 sub discover ($self, $paths, $cache) {
   for my $path (@$paths) {
-    eval { $self->_identify($path, $cache); 1 } or push @{$self->{errors}}, "$@";
+    eval { $self->_identify($path, $cache); 1 } or do {
+      my $failure = "$@";
+      report_error( root => $self->{root}, operation => 'identify torrent',
+                    path => $path, message => $failure );
+      push @{$self->{errors}}, $failure;
+    };
   }
 }
 
@@ -186,10 +192,16 @@ sub classify ($self, $parser, $store) {
       for my $field (qw(torrent_name payload_root_name payload_probe_name payload_probe_path)) {
         next unless defined $parse->{$field};
         my $text = eval { _text($parse->{$field}) };
+        if ( $@ ) {
+          report_error( root => $self->{root}, path => $path, operation => 'decode torrent metadata',
+                        message => "Invalid text encoding in $field" );
+        }
         $parse->{$field} = $text if defined $text;
       }
     }
     if ((fingerprint($path) // '') ne $keeper->{fingerprint}) {
+      report_error( root => $self->{root}, message => "Keeper changed", path => $path,
+                    operation => 'classify duplicates' );
       push @{$self->{errors}}, "Keeper changed: $path";
       next;
     }
@@ -207,6 +219,8 @@ sub classify ($self, $parser, $store) {
       if (compare($path, $other->{path}) != 0 ||
           (fingerprint($path) // '') ne $keeper->{fingerprint} ||
           (fingerprint($other->{path}) // '') ne $other->{fingerprint}) {
+        report_error( root => $self->{root}, message => "Cannot verify duplicate", path => $other->{path},
+                    operation => 'classify duplicates' );
         push @{$self->{errors}}, "Cannot verify duplicate: $other->{path}";
         next;
       }
@@ -227,6 +241,9 @@ sub needs_metadata ($row) {
 sub valid_source ($parser, $row) {
   my $path = $row->{path} // $row->{source_path};
   my $parsed = eval { $parser->parse_file($path) };
+  if ( $@ ) {
+    report_error( message => "$@", path => $path, operation => 'validate repair source' );
+  }
   return $parsed && $parsed->{ok} && $parsed->{recovery_metadata_ok}
     && lc($parsed->{hash}) eq lc($row->{hash})
     && (fingerprint($path) // '') eq $row->{fingerprint};
@@ -238,6 +255,9 @@ sub valid_source ($parser, $row) {
 sub finish ($self, $parser, $snapshot, $fetch) {
   return unless $self->{all} || $self->{enabled}{restoration};
   my $live = $fetch ? eval { $fetch->() } : undef;
+  if ( $fetch && $@ ) {
+    report_error( root => $self->{root}, message => "$@", operation => 'restoration inventory' );
+  }
   if (!defined $live) {
     $self->{restoration_note} = 'Live qBittorrent inventory unavailable, restoration skipped';
     push @{$self->{errors}}, $self->{restoration_note} if $self->{enabled}{restoration};

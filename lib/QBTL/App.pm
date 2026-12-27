@@ -2,6 +2,7 @@ package QBTL::App;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 
 use File::Path qw( make_path );
@@ -245,6 +246,14 @@ sub _live_inventory ($self) {
   return $self->_inventory_client->live_inventory;
 }
 
+sub _checked_inventory ( $self ) {
+  my $live = eval { $self->_live_inventory };
+  if ( $@ ) {
+    report_error( message => "$@", operation => 'check live inventory' );
+  }
+  return $live;
+}
+
 sub local ( $self ) {
   $self->{local} //=
       QBTL::Process::Local->new(
@@ -291,13 +300,18 @@ sub _qbtl_home ( $self ) {
 sub _reconcile_queues ( $self, $root, $verbose = 0, %options ) {
   my $report = eval { QBTL::DB::Queue->new($root)->reconcile(%options) };
   if (!$report) {
-    warn "Queue audit deferred: $@";
+    my $failure = $@;
+    report_error( root => $root, operation => 'queue reconciliation',
+                  condition => 'audit_deferred', message => $failure );
+    warn "Queue audit deferred: $failure";
     return 1;
   }
   my $failed = 0;
   for my $queue (sort keys %$report) {
     my $row = $report->{$queue};
     if ($row->{error}) {
+      report_error( root => $root, operation => 'queue reconciliation', category => $queue,
+                    condition => 'audit_deferred', message => $row->{error} );
       warn "$queue audit deferred: $row->{error}";
       $failed = 1;
       next;
@@ -426,15 +440,15 @@ sub _add_queue_cli ($self,$cmd='list',@args) {
     return 0;
   }
   if ($cmd eq 'from-batch') {
-    my $results = $q->queue_repairs($q->batch_key("restoration",$id),eval { $self->_live_inventory });
+    my $results = $q->queue_repairs($q->batch_key("restoration",$id),$self->_checked_inventory);
     my $failed = 0;
     $failed += $self->{renderer}->qbt_add($_) for @$results;
     say scalar(@$results)." restoration tasks reviewed, $failed rejected.";
     return $failed ? 1 : 0;
   }
   my $rows = $batch
-    ? ($cmd eq 'check' ? $q->check_add_batch($id,eval { $self->_live_inventory }) : $q->add_batch_rows($id))
-    : $cmd eq 'check' ? [$q->check_add($id,eval { $self->_live_inventory })]
+    ? ($cmd eq 'check' ? $q->check_add_batch($id,$self->_checked_inventory) : $q->add_batch_rows($id))
+    : $cmd eq 'check' ? [$q->check_add($id,$self->_checked_inventory)]
                              : $q->add_tasks($id);
   if ($batch && !@$rows) {
     say "ADD batch $id: all tasks transferred.";
@@ -526,6 +540,12 @@ sub _queue_cli ($self, @args) {
 
 
 sub run_cli ( $self, @argv ) {
+  local $QBTL::Process::Errors::ROOT = $self->{config}->installation_root;
+  local $QBTL::Process::Errors::PREVIEW = scalar grep { $_ eq '--dry-run' } @argv;
+  local %QBTL::Process::Errors::CONTEXT = (
+    command => QBTL::Process::Diagnostics::command( @argv ),
+  );
+  QBTL::Process::Errors::begin_error_run();
   my $cmd = shift @argv // 'help';
 
   if ($cmd eq 'queue' && @argv>=2 && $argv[0] eq 'duplicates' && $argv[1] eq 'direct') {

@@ -31,6 +31,7 @@ my $tmp = tempdir(CLEANUP=>1);
 my $root = "$tmp/QBTL";
 my $src = "$tmp/source";
 make_path($root,$src);
+local $ENV{QBTL_LOG_DIR} = "$root/logs";
 my $path = "$src/Example.torrent";
 sub write_file ($file,$body) {
   open my $fh,'>:raw',$file or die $!;
@@ -87,4 +88,14 @@ is $app->run_cli(qw(queue add batch 2)),1,'unconfirmed skipped and reported';
 is $q->add_tasks(2)->[0]{status},'unconfirmed','held for review';
 is $app->run_cli(qw(queue add task 2)),1,'repeat unconfirmed blocked';
 is scalar @{$ua->{posts}},2,'read retries never resubmit';
+open my $events, '<:raw', "$root/logs/errors.log" or die $!;
+my @submission = grep { ( $_->{context}{operation} // '' ) eq 'ADD submission' }
+                 map { JSON::PP::decode_json($_) } <$events>;
+is scalar @submission, 2, 'one outcome per actual submission';
+is $submission[0]{context}{operation_status}, 'completed', 'confirmed despite rejection';
+is $submission[0]{dispatch}, 'specific', 'verified recovery handled';
+is $submission[1]{context}{operation_status}, 'unconfirmed', 'unconfirmed visible';
+is $submission[1]{dispatch}, 'generic', 'unconfirmed diagnostic';
+is $submission[1]{context}{batch}, 2, 'batch context';
+is $submission[1]{context}{task}, 2, 'task context';
 done_testing;
