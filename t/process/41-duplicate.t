@@ -90,6 +90,12 @@ ok -f $duplicate && -s $target == 8,'collision preserved';
 unlink $target or die $!;
 is $app->run_cli(qw(queue duplicates task 1)),0,'individual duplicate moved';
 ok !-e $duplicate && -f $target && -f $keeper,'source relocated and keeper retained';
+my $db = DBI->connect("dbi:SQLite:dbname=$root/qbtl.db",'','',{RaiseError=>1});
+sub count_path ($path) {
+  return scalar $db->selectrow_array('SELECT count(*) FROM LOC_torrents WHERE path=?',undef,$path);
+}
+is count_path($duplicate),0,'successful relocation retires inventory immediately';
+is count_path($keeper),1,'keeper stays indexed';
 is File::Compare::compare($target,$keeper),0,'identical bytes';
 is $q->rows($by_path{$duplicate}{batch_id})->[0]{status},'completed','task completed';
 is $q->{dbh}->selectrow_array('SELECT keeper_path FROM queued_for_deletion WHERE original_path=?',undef,$duplicate),$keeper,'provenance';
@@ -107,7 +113,20 @@ is $app->run_cli(qw(queue duplicates batch 2)),1,'blocked member reported';
 ok -f $next->[1]{source_path} && -s $occupied == 4,'no overwrite';
 is scalar(grep { $_->{status} eq 'completed' } @{$q->rows($q->batch_key('duplicates',2))}),2,'other members moved';
 unlink $occupied or die $!;
-is $app->run_cli(qw(queue duplicates batch 2)),0,'resume remaining member';
+$db->do(q{CREATE TRIGGER fail_inventory BEFORE DELETE ON LOC_torrents
+  BEGIN SELECT RAISE(ABORT,'forced inventory failure'); END});
+is $app->run_cli(qw(queue duplicates batch 2)),0,'successful move despite inventory failure';
+is count_path($next->[1]{source_path}),1,'inventory remains retryable';
+ok -f $occupied,'audited destination retained';
+open my $log,'<',"$root/logs/errors.log" or die $!;
+my $events = join '',<$log>;
+like $events,qr/inventory_reconciliation_deferred/,'persistent handler';
+like $events,qr/_handler_inventory_reconciliation_deferred/,'specific dispatch';
+$db->do('DROP TRIGGER fail_inventory');
+is $app->run_cli(qw(local reconcile --dry-run)),0,'inventory preview';
+is count_path($next->[1]{source_path}),1,'preview preserves stale row';
+is $app->run_cli('audit'),0,'startup reconciliation';
+is count_path($next->[1]{source_path}),0,'retry retires stale row';
 is $app->run_cli(qw(queue duplicates batch 2)),0,'repeat safe';
 is scalar(grep { $_->{status} eq 'completed' && $_->{attempts} == 1 } @{$q->rows($q->batch_key('duplicates',2))}),3,'one attempt per move';
 ok -f $keeper && -f $variant && -f $bad,'other categories preserved';

@@ -113,7 +113,7 @@ sub _evaluate ($path,$name,$parser,$files) {
 
 # Never relax the batch engine's blanket BT_backup exclusion. Require a
 # named external keeper AND a separate canonical pair in the client directory.
-sub relocate ($root,$name,$copy,$dry) {
+sub relocate ($root,$name,$copy,$dry,$db_path=undef) {
   my $dir = "$ENV{HOME}/Library/Application Support/qBittorrent/BT_backup";
   my $bin = "$root/queued_for_deletion";
   if ($name !~ m{\A[^/[:cntrl:]]+[.]torrent\z}i ||
@@ -157,7 +157,7 @@ sub relocate ($root,$name,$copy,$dry) {
   }
   if (!$dry) {
     QBTL::DB::Queue->new($root)->move_into('queued_for_deletion',$src,$target,
-      hash=>$hash,keeper_path=>$keeper,reason=>'verified BT_backup duplicate',
+      inventory_db=>$db_path,hash=>$hash,keeper_path=>$keeper,reason=>'verified BT_backup duplicate',
       duplicate=>{md5=>$md5,fingerprint=>$fp,keeper_path=>$keeper,keeper_fingerprint=>$kp});
   }
   return $target;

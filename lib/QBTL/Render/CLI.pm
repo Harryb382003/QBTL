@@ -386,6 +386,17 @@ sub batches ($self, $rows) {
   return 0;
 }
 
+sub inventory_report ($self,$r,$dry) {
+  my $out = $self->{out};
+  if ($r->{error}) {
+    say {$out} "Inventory reconciliation deferred: $r->{error}";
+    return;
+  }
+  my $action = $dry ? 'would remove ' . ($r->{missing}+$r->{queue}) : "removed $r->{removed}";
+  say {$out} "LOC_torrents: $r->{checked} checked, $r->{unverified} unverified, $action";
+  say {$out} "  Absent paths: $r->{missing} ordinary, $r->{queue} queue; dependent parse indexes: $r->{indexed}";
+}
+
 sub backup_report ($self,$report) {
   if (!$report) { return; }
   my $out = $self->{out};
@@ -423,6 +434,7 @@ sub _safe_entry ($name) {
 
 sub plan ($self, $plan, $reserve, $dry, $verbose) {
   my $out = $self->{out};
+  if ($plan->{inventory}) { $self->inventory_report($plan->{inventory},$dry); }
   if ($dry) { $self->backup_report($plan->{backup}); }
   my $summary = QBTL::Process::Preflight->summarize($plan->{items}, $reserve);
   my $label = $dry ? ($plan->{label} // 'Dry run') : $plan->{label} // ($plan->{plan_id}

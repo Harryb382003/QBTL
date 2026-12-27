@@ -2,6 +2,7 @@ package QBTL::App;
 
 use v5.40;
 use common::sense;
+use QBTL::DB::Inventory ();
 use QBTL::InfoHash qw( valid_hash text_hash );
 use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
@@ -320,6 +321,15 @@ sub _reconcile_queues ( $self, $root, $verbose = 0, %options ) {
     say "$queue: ", join(', ', map { "$_=$row->{$_}" } qw(added updated unchanged removed))
       if $verbose;
   }
+  # Startup audit. A scan owns its own scoped pass after discovery succeeds.
+  my $file = $self->{config}->db_path;
+  if (!$options{create_missing} && -f $file && !$QBTL::Process::Errors::PREVIEW) {
+    my $inventory = QBTL::DB::Inventory::reconcile($root,$file);
+    if ($verbose || $inventory->{removed}) {
+      $self->{renderer}->inventory_report($inventory,0);
+    }
+    if ($inventory->{error}) { $failed = 1; }
+  }
   return $failed;
 }
 
@@ -549,13 +559,23 @@ sub run_cli ( $self, @argv ) {
   QBTL::Process::Errors::begin_error_run();
   my $cmd = shift @argv // 'help';
 
+  if ($cmd eq 'local' && @argv && $argv[0] eq 'reconcile') {
+    if (@argv != 2 || $argv[1] !~ /\A--(?:dry-run|apply)\z/) {
+      die "Usage: qbtl local reconcile --dry-run|--apply\n";
+    }
+    my $dry = $argv[1] eq '--dry-run';
+    my $report = QBTL::DB::Inventory::reconcile($self->{config}->installation_root,
+      $self->{config}->db_path,dry_run=>$dry);
+    $self->{renderer}->inventory_report($report,$dry);
+    return $report->{error} ? 1 : 0;
+  }
   if ($cmd eq 'local' && @argv && $argv[0] eq 'backup-duplicate') {
     if (@argv != 4 || $argv[3] !~ /\A--(?:dry-run|move)\z/) {
       die "Usage: qbtl local backup-duplicate NAME.torrent KEEPER.torrent --dry-run|--move\n";
     }
     my $dry = $argv[3] eq '--dry-run';
     my $target = QBTL::Process::Backup::relocate(
-      $self->{config}->installation_root, $argv[1], $argv[2], $dry);
+      $self->{config}->installation_root, $argv[1], $argv[2], $dry, $self->{config}->db_path);
     say ($dry ? "Verified, would move to $target" : "Moved to $target");
     return 0;
   }

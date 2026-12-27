@@ -744,7 +744,7 @@ sub execute_duplicate ($self,$config,$number,$batch=undef) {
   my $ok = eval {
     QBTL::DB::Queue->new($self->{root})->move_into('queued_for_deletion',
       @$op{qw(source_path destination_path)},duplicate=>$op,
-      hash=>$op->{hash},keeper_path=>$op->{keeper_path},reason=>'byte-identical duplicate');
+      inventory_db=>$config->db_path,hash=>$op->{hash},keeper_path=>$op->{keeper_path},reason=>'byte-identical duplicate');
     1;
   };
   my $error = $ok ? undef : ($@ || 'Move failed');

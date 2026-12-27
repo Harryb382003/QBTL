@@ -67,6 +67,7 @@ sub topics ( $class ) {
                     [ scan    => 'Full local .torrent/.fastresume scan' ],
                     [ 'backup-duplicate NAME.torrent KEEPER.torrent --dry-run|--move'
                       => 'Verify one unusual BT_backup file against an external copy and optionally queue it for deletion' ],
+                    [ 'reconcile --dry-run|--apply' => 'Review or prune confirmed absent local inventory paths only' ],
                     [ refresh => 'Refresh identities and plan changed files' ],
            ],
            examples => [

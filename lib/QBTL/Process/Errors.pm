@@ -65,6 +65,7 @@ sub report_fatal ( $failure ) {
 our ( $ROOT, $PREVIEW, $BUSY, %CONTEXT );
 my %operational = (
   volume => 2100, qbt_unavailable => 4000, audit_deferred => 6200,
+  inventory_reconciliation_deferred => 6201,
   confirmed_add => 4200, configuration => 7000, cancelled => 6000,
 );
 sub log_volume_error ( %arg ) {
@@ -85,6 +86,11 @@ sub rollback ( $dbh, $primary ) {
                   signature => 'Database rollback failed', operation_status => 'failed' );
   }
   return $ok;
+}
+
+# Retain the row as retry evidence. Never resubmit a completed move.
+sub _handler_inventory_reconciliation_deferred ( %arg ) {
+  return {action=>'retry_inventory_on_scan'};
 }
 
 sub _handler_operational ( %arg ) {
@@ -180,7 +186,9 @@ sub has_error ( %arg ) {
   my ( $source, $line ) = _exception_origin( $message, $arg{source} // $file, $fallback_line );
   my $known = _classify( $message );
   if ( defined $arg{condition} && exists $operational{$arg{condition}} ) {
-    $known = { code => $operational{$arg{condition}}, handler => '_handler_operational' };
+    $known = { code => $operational{$arg{condition}}, handler =>
+      $arg{condition} eq 'inventory_reconciliation_deferred'
+        ? '_handler_inventory_reconciliation_deferred' : '_handler_operational' };
   }
   my ( $signature, $detail ) = _unhandled_identity( $message, $arg{path}, $source, $line );
   $signature = $arg{signature} // $signature;

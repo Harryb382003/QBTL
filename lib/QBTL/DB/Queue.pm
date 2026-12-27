@@ -2,6 +2,7 @@ package QBTL::DB::Queue;
 
 use v5.40;
 use common::sense;
+use QBTL::DB::Inventory ();
 use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 use DBI;
@@ -135,6 +136,7 @@ sub move_into ( $self, $queue, $source, $target, %arg ) {
     die "Duplicate identity mismatch\n" unless $queue eq 'queued_for_deletion'
       && $row->{md5} eq $op->{md5} && $row->{fingerprint} eq $op->{fingerprint};
   }
+  my $source_fp = $row->{fingerprint};
   $row->{queued_filename} = _text(basename($target));
   $row->{original_path} = _text($source);
   $row->{keeper_path} = _text($arg{keeper_path});
@@ -161,7 +163,14 @@ sub move_into ( $self, $queue, $source, $target, %arg ) {
                   operation => 'finalize queue audit', operation_status => 'moved',
                   path => $source, destination_path => $target, message => "$failure" );
     warn "Audit finalization deferred: $failure";
+    return 1;
   };
+  # Never let inventory failure change the outcome of a completed move.
+  my $file = $arg{inventory_db} // "$self->{root}/qbtl.db";
+  if (defined $arg{inventory_db} || -e $file) {
+    QBTL::DB::Inventory::reconcile($self->{root},$file,source=>$row->{original_path},
+      fingerprint=>$source_fp,hash=>$row->{hash},md5=>$row->{md5});
+  }
   return 1;
 }
 

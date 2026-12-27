@@ -2,6 +2,7 @@ package QBTL::Process::Local;
 
 use v5.40;
 use common::sense;
+use QBTL::DB::Inventory ();
 use feature qw( signatures );
 
 use Time::HiRes    qw( time );
@@ -144,6 +145,10 @@ sub _scan_common ( $self, %arg ) {
     $plan->classify($self->parser, sub {});
     $plan->finish($self->parser, $qbt, $self->{live_inventory});
     QBTL::DB::Execution->preview($plan);
+    if (-f $self->{db_path}) {
+      $plan->{inventory} = QBTL::DB::Inventory::reconcile($root,$self->{db_path},
+        scope=>$arg{path},dry_run=>1);
+    }
     $plan->{backup} = $self->_backup_report($plan);
     return {ok => !@{$plan->{errors}}, plan => $plan, dry_run => 1,
             problems => $plan->{errors}, elapsed => _elapsed($started)};
@@ -216,6 +221,7 @@ sub _scan_common ( $self, %arg ) {
           $fastresume_parse_problem++ if $result->{parse_problem};
         }
       });
+      $plan->{inventory} = QBTL::DB::Inventory::reconcile($root,$self->{db_path},scope=>$arg{path});
       $plan->finish($self->parser, $qbt, $self->{live_inventory});
       $plan->{batch_id} = QBTL::DB::Execution->new($plan->{root},$self->{max_batch_size})->save(
         $plan, $arg{path} // 'Full local scan');
