@@ -394,32 +394,72 @@ sub _domain_label ( $host ) {
   return $part[-2];
 }
 
+# Require a usable v1 info dictionary for recovery. Normal inventory
+# can retain incomplete evidence, but it must not become a repair source.
+sub _recovery_metadata_ok ( $info ) {
+  return 0
+      unless ref( $info ) eq 'HASH'
+      && length( _string_value( $info->{name} ) // '' );
+  my $piece = _integer_value( $info->{'piece length'} );
+  return 0 unless defined $piece && $piece > 0;
+  my $pieces = _string_value( $info->{pieces} );
+  return 0 unless defined $pieces;
+  my $total = 0;
+  if ( exists $info->{files} ) {
+    return 0
+        if exists $info->{length}
+        || ref( $info->{files} ) ne 'ARRAY'
+        || !@{$info->{files}};
+    for my $file ( @{$info->{files}} ) {
+      return 0
+          unless ref( $file ) eq 'HASH'
+          && length( _torrent_file_path( $file->{path} ) // '' );
+      my $size = _integer_value( $file->{length} );
+      return 0 unless defined $size && $size >= 0;
+      $total += $size;
+    }
+  } else {
+    $total = _integer_value( $info->{length} );
+  }
+  return 0 unless defined $total && $total > 0;
+  return
+      length( $pieces ) == 20 * ( 1 + int( ( $total - 1 ) / $piece ) ) ? 1 : 0;
+}
+
 sub parse_file ( $self, $path ) {
-  return {
-          ok      => 0,
-          path    => $path,
-          problem => 'path is missing',}
-      if !defined $path || $path eq '';
+  if ( !defined $path || $path eq '' ) {
+    return {
+      ok      => 0,
+      path    => $path,
+      problem => 'path is missing',
+    };
+  }
 
-  return {
-          ok      => 0,
-          path    => $path,
-          problem => 'path does not exist',}
-      if !-e $path;
+  if ( !-e $path ) {
+    return {
+      ok      => 0,
+      path    => $path,
+      problem => 'path does not exist',
+    };
+  }
 
-  return {
-          ok      => 0,
-          path    => $path,
-          problem => 'path is not a file',}
-      if !-f $path;
+  if ( !-f $path ) {
+    return {
+      ok      => 0,
+      path    => $path,
+      problem => 'path is not a file',
+    };
+  }
 
   my $raw = do {
-    open my $fh, '<:raw',
-        $path
-        or return {
-                   ok      => 0,
-                   path    => $path,
-                   problem => "open failed: $!",};
+    my $fh;
+    if ( !open $fh, '<:raw', $path ) {
+      return {
+        ok      => 0,
+        path    => $path,
+        problem => "open failed: $!",
+      };
+    }
 
     local $/;
     <$fh>;
@@ -431,10 +471,12 @@ sub parse_file ( $self, $path ) {
   {
     local $SIG{__WARN__} = sub {
       my $warning = shift;
-      warn $warning if $warning !~ m{/Bencode\.pm line \d+};
+      if ( $warning !~ m{/Bencode\.pm line \d+} ) {
+        warn $warning;
+      }
     };
 
-    $data = eval { bdecode( $raw ) };
+    $data         = eval { bdecode( $raw ) };
     $decode_error = $@;
   }
 
@@ -451,11 +493,10 @@ sub parse_file ( $self, $path ) {
     }
 
     return {
-      ok             => 0,
-      problem        => "bdecode failed: $problem",
-      problem_source => $problem_source,
-      problem_line   => $problem_line,
-    };
+            ok             => 0,
+            problem        => "bdecode failed: $problem",
+            problem_source => $problem_source,
+            problem_line   => $problem_line,};
   }
 
   my $hash;
@@ -477,7 +518,7 @@ hash.fastresume',};
     return {
             ok            => 1,
             file_type     => $file_type,
-            hash      => $hash,
+            hash          => $hash,
             observed_keys => _observed_top_level_keys( $data ),};
   }
 
@@ -498,33 +539,33 @@ hash.fastresume',};
             problem   => 'raw info dictionary was not found',};
   }
 
-  $hash = sha1_hex($raw_info);
+  $hash = sha1_hex( $raw_info );
   my $observed_keys = _observed_top_level_keys( $data );
   push @{$observed_keys}, @{_observed_info_keys( $data->{info} )};
 
   my $payload = _payload_metadata( $data->{info} );
 
   return {
-          ok                 => 1,
-          path               => $path,
-          hash           => $hash,
-          hash               => $hash,
-          torrent_name       => _string_value( $data->{info}{name} ),
-          comment            => _string_value( $data->{comment} ),
-          announce           => _string_value( $data->{announce} ),
-          created_by         => _string_value( $data->{'created by'} ),
-          creation_date      => _integer_value( $data->{'creation date'} ),
-          payload_kind       => $payload->{payload_kind},
-          payload_root_name  => $payload->{payload_root_name},
-          payload_file_count => $payload->{payload_file_count},
-          payload_total_size => $payload->{payload_total_size},
-          payload_probe_path => $payload->{payload_probe_path},
-          payload_probe_name => $payload->{payload_probe_name},
-          trackers           => _trackers( $data ),
-          payload_files      => _payload_files( $data->{info} ),
-          info_fields        => _info_fields( $data->{info} ),
-          observed_keys      => $observed_keys,
-          file_type          => $file_type,};
+          ok                   => 1,
+          path                 => $path,
+          recovery_metadata_ok => _recovery_metadata_ok( $data->{info} ),
+          hash                 => $hash,
+          torrent_name         => _string_value( $data->{info}{name} ),
+          comment              => _string_value( $data->{comment} ),
+          announce             => _string_value( $data->{announce} ),
+          created_by           => _string_value( $data->{'created by'} ),
+          creation_date        => _integer_value( $data->{'creation date'} ),
+          payload_kind         => $payload->{payload_kind},
+          payload_root_name    => $payload->{payload_root_name},
+          payload_file_count   => $payload->{payload_file_count},
+          payload_total_size   => $payload->{payload_total_size},
+          payload_probe_path   => $payload->{payload_probe_path},
+          payload_probe_name   => $payload->{payload_probe_name},
+          trackers             => _trackers( $data ),
+          payload_files        => _payload_files( $data->{info} ),
+          info_fields          => _info_fields( $data->{info} ),
+          observed_keys        => $observed_keys,
+          file_type            => $file_type,};
 }
 
 sub _string_value ( $value ) {

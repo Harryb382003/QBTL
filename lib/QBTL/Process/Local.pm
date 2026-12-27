@@ -6,10 +6,10 @@ use feature qw( signatures );
 
 use Time::HiRes    qw( time );
 use File::Basename qw( basename );
-use File::Copy     qw( move );
-use File::Path     qw( make_path );
 use File::Spec;
-use Digest::MD5 ();
+use QBTL::Process::Plan;
+use QBTL::DB::Execution;
+use DBI;
 
 use QBTL::DB;
 use QBTL::Local::Parser;
@@ -79,7 +79,7 @@ sub _scan_common ( $self, %arg ) {
   my $started      = time;
   my $threshold    = $arg{threshold} // 20;
   my $refresh_only = $arg{refresh_only} ? 1 : 0;
-  my $scan         = $self->scanner->scan_torrents( path => $arg{path}, );
+  my $scan = $arg{cached} ? {ok=>1} : $self->scanner->scan_torrents(path=>$arg{path});
 
   if ( !$scan->{ok} ) {
     return {
@@ -99,174 +99,111 @@ sub _scan_common ( $self, %arg ) {
             problems         => $scan->{problems} // [],};
   }
 
+  my $plan = QBTL::Process::Plan->new(
+    root => $self->{install_root} // File::Basename::dirname($self->{db_path}),
+    pool => $self->{pool}, options => $arg{options} // $self->{options},
+  );
+  if ($arg{dry_run} || $arg{cached}) {
+    my $dbh = -f $self->{db_path} ? DBI->connect(
+      "dbi:SQLite:dbname=$self->{db_path}", '', '',
+      {sqlite_open_flags=>1, sqlite_unicode=>1, RaiseError=>1, PrintError=>0}) : undef;
+    my ($cache, $qbt) = _planning_cache($dbh);
+    if ($arg{cached}) {
+      $plan->cached($cache,$qbt,$arg{path});
+      die "No cached identities in scope. Run a connected local scan first.\n"
+        unless $plan->{counts}{cached};
+      if ($arg{dry_run}) {
+        QBTL::DB::Execution->preview($plan);
+      } else {
+        $plan->{batch_id} = QBTL::DB::Execution->new($plan->{root},$self->{max_batch_size})->save(
+          $plan, 'Cached: ' . ($arg{path} // 'all'));
+      }
+      return {ok=>1, plan=>$plan, cached=>1};
+    }
+    $plan->discover($scan->{types}{torrent}{paths}, $cache);
+    $plan->classify($self->parser, sub {});
+    $plan->finish($self->parser, $qbt, $self->{live_inventory});
+    QBTL::DB::Execution->preview($plan);
+    return {ok => !@{$plan->{errors}}, plan => $plan, dry_run => 1,
+            problems => $plan->{errors}, elapsed => _elapsed($started)};
+  }
+
   return $self->db_process->with_db(
     sub ( $db, $dbh ) {
-      my $skipped_known            = 0;
-      my $fastresume_stored        = 0;
-      my $fastresume_parsed        = 0;
-      my $fastresume_parse_problem = 0;
-      my $skipped_excluded         = 0;
-      my %torrent_culled           = (
-        presumed_duplicate         => 0,
-        previously_catalogued      => 0,
-        preclassified_for_deletion => 0,
-        qbt_bt_backup              => 0,
-      );
-      my %fastresume_decode_skipped = (
-        preclassified_for_deletion => 0,
-        qbt_bt_backup              => 0,
-      );
-      my $stored                   = 0;
-      my $parsed                   = 0;
-      my $parse_problem            = 0;
-      my @parse_problem_detail;
-
-      my $fastresume_skipped_excluded = 0;
-      my $fastresume_skipped_known    = 0;
+      my ($cache,$qbt) = _planning_cache($dbh);
+      $plan->discover($scan->{types}{torrent}{paths}, $cache);
       my @problem;
-      my @stored_torrents;
-
-      my $broad_scan = defined $arg{path} && $arg{path} ne '' ? 0 : 1;
-
-      for my $type ( qw(torrent fastresume) ) {
-        for my $path ( @{$scan->{types}{$type}{paths} // []} ) {
-          if ( $refresh_only ) {
-            my $known =
-                  $type eq 'fastresume'
-                ? $db->local_fastresume_file_exists( $dbh, $path )
-                : $db->local_torrent_file_exists( $dbh, $path );
-
-            if ( $known ) {
-              if ( $type eq 'fastresume' ) {
-                $fastresume_skipped_known++;
-              } else {
-                $skipped_known++;
-              }
-
-              next;
-            }
-          }
-
-          my $excluded_reason =
-              $broad_scan ? _broad_excluded_reason( $path ) : undef;
-          my $excluded = defined $excluded_reason ? 1 : 0;
-
-          if ( $type eq 'fastresume' ) {
-            my $stored_one =
-                $self->_store_fastresume_path(
-                                               db       => $db,
-                                               dbh      => $dbh,
-                                               path     => $path,
-                                               backend  => $scan->{backend},
-                                               problems => \@problem,
-                                               parse    => $excluded ? 0 : 1, );
-
-            $fastresume_stored++ if $stored_one->{stored};
-
-            if ( $excluded ) {
-              $fastresume_skipped_excluded++;
-              $fastresume_decode_skipped{$excluded_reason}++;
-            } else {
-              $fastresume_parsed++ if $stored_one->{parsed};
-
-              $fastresume_parse_problem++
-                  if $stored_one->{parse_problem};
-            }
-
-            next;
-          }
-
-          if ( $excluded ) {
-            $skipped_excluded++;
-            $torrent_culled{$excluded_reason}++;
-            next;
-          }
-
-          my $stored_one =
-              $self->_store_torrent_path(
-                                          db       => $db,
-                                          dbh      => $dbh,
-                                          path     => $path,
-                                          backend  => $scan->{backend},
-                                          problems => \@problem, );
-
-          if ( $stored_one->{stored} ) {
-            $stored++;
-
-            push @stored_torrents, $stored_one;
-          }
-
-          if ( $stored_one->{parse_problem} ) {
+      my @parse_problem_detail;
+      my ($parsed, $parse_problem, $fastresume_stored, $fastresume_parsed,
+          $fastresume_parse_problem, $fastresume_skipped_excluded,
+          $fastresume_skipped_known) = (0) x 7;
+      my %fastresume_decode_skipped;
+      my $counts = $plan->{counts};
+      my $stored = scalar @{$plan->{files}};
+      my $torrent_classified = $scan->{types}{torrent}{count};
+      my $skipped_known = $counts->{cached};
+      my $skipped_excluded = $counts->{protected};
+      my %torrent_culled;
+      my $backend = $scan->{backend};
+      $db->_in_transaction($dbh, sub {
+        my $upsert = $dbh->prepare(q{
+          INSERT INTO LOC_torrents (path,seen,backend,md5,size,mtime,fingerprint)
+          VALUES (?,1,?,?,?,?,?)
+          ON CONFLICT(path) DO UPDATE SET seen=1,backend=excluded.backend,
+            md5=excluded.md5,size=excluded.size,mtime=excluded.mtime,
+            fingerprint=excluded.fingerprint,hash=NULL
+        });
+        my $invalidate = $dbh->prepare('DELETE FROM LOC_torrents_info_index WHERE path=?');
+        for my $row (@{$plan->{files}}) {
+          next if $row->{old};
+          $invalidate->execute($row->{path}) if exists $cache->{$row->{path}};
+          $upsert->execute($row->{path},$backend,@{$row}{qw(md5 size mtime fingerprint)});
+        }
+        $plan->classify($self->parser, sub ($keeper, $parse) {
+          my $result = $self->_store_torrent_contents(
+            db=>$db, dbh=>$dbh, path=>$keeper->{path}, parse=>$parse, problems=>\@problem);
+          $parsed++ if $result->{parsed};
+          if ($result->{parse_problem}) {
             $parse_problem++;
-
-            push @parse_problem_detail, $stored_one->{parse_problem_detail}
-                if $stored_one->{parse_problem_detail};
+            push @parse_problem_detail, $result->{parse_problem_detail};
           }
+          die "Could not save torrent metadata\n" unless $result->{parse_problem} || $result->{parsed};
+        });
+        my $link = $dbh->prepare('UPDATE LOC_torrents SET hash=? WHERE path=?');
+        for my $row (@{$plan->{files}}) {
+          next unless $row->{hash};
+          next if $row->{old} && ($row->{old}{hash} // '') eq $row->{hash};
+          $link->execute($row->{hash},$row->{path});
         }
-      }
-
-      my $pre_cull =
-          $self->_pre_cull(
-                            db       => $db,
-                            dbh      => $dbh,
-                            torrents => \@stored_torrents,
-                            problems => \@problem, );
-
-      for my $reason ( keys %{ $pre_cull->{culled} // {} } ) {
-        $torrent_culled{$reason} += $pre_cull->{culled}{$reason} // 0;
-      }
-
-      my $unculled_torrents = $pre_cull->{retained} // [];
-
-      my $torrent_disposition_total = scalar @$unculled_torrents;
-      $torrent_disposition_total += $_ for values %torrent_culled;
-
-      my $torrent_classified = $scan->{types}{torrent}{count} // 0;
-
-      if ( $torrent_disposition_total != $torrent_classified ) {
-        my $error = has_error(
-          source  => __FILE__,
-          line    => __LINE__,
-          message => 'local torrent accounting mismatch',
-          classified => $torrent_classified,
-          accounted  => $torrent_disposition_total,
-        );
-        push @problem, $error->{message} if $error->{first};
-      }
-
-      for my $torrent ( @$unculled_torrents ) {
-        my $stored_contents =
-            $self->_store_torrent_contents(
-                                            db       => $db,
-                                            dbh      => $dbh,
-                                            path     => $torrent->{path},
-                                            problems => \@problem, );
-
-        $parsed++ if $stored_contents->{parsed};
-
-        if ( $stored_contents->{parse_problem} ) {
-          $parse_problem++;
-
-          push @parse_problem_detail, $stored_contents->{parse_problem_detail}
-              if $stored_contents->{parse_problem_detail};
+        for my $path (@{$scan->{types}{fastresume}{paths} // []}) {
+          my $excluded = _broad_excluded_reason($path);
+          if ($refresh_only && $dbh->selectrow_array(
+              'SELECT 1 FROM LOC_torrents_fastresume WHERE path=?',undef,$path)) {
+            $fastresume_skipped_known++;
+            next;
+          }
+          my $result = $self->_store_fastresume_path(
+            db=>$db, dbh=>$dbh, path=>$path, backend=>$backend,
+            problems=>\@problem, parse=>!$excluded);
+          $fastresume_stored++ if $result->{stored};
+          if ($excluded) {
+            $fastresume_skipped_excluded++;
+            $fastresume_decode_skipped{$excluded}++;
+          }
+          $fastresume_parsed++ if $result->{parsed};
+          $fastresume_parse_problem++ if $result->{parse_problem};
         }
+      });
+      $plan->finish($self->parser, $qbt, $self->{live_inventory});
+      $plan->{batch_id} = QBTL::DB::Execution->new($plan->{root},$self->{max_batch_size})->save(
+        $plan, $arg{path} // 'Full local scan');
+      $torrent_culled{presumed_duplicate} = $counts->{duplicates};
+      $torrent_culled{previously_catalogued} = $counts->{skipped};
+      for my $path (@{$scan->{types}{torrent}{paths}}) {
+        my $reason = _broad_excluded_reason($path);
+        $torrent_culled{$reason}++ if $reason;
       }
-
-      my $torrent_content_attempted = $parsed + $parse_problem;
-
-      if ( $torrent_content_attempted != scalar @$unculled_torrents ) {
-        my $error = has_error(
-          source  => __FILE__,
-          line    => __LINE__,
-          message => 'local torrent decode accounting mismatch',
-          retained => scalar @$unculled_torrents,
-          accounted => $torrent_content_attempted,
-        );
-        push @problem, $error->{message} if $error->{first};
-      }
-
-      #       my $metadata_candidates =
-      #           $db->promotion_candidates( $dbh, threshold => $threshold, );
+      my $torrent_content_attempted = $counts->{parsed};
 
       my $metadata_candidates = {
                                  ok         => 1,
@@ -322,7 +259,8 @@ sub _scan_common ( $self, %arg ) {
 
         torrent_seen       => $scan->{types}{torrent}{count} // 0,
         torrent_classified => $scan->{types}{torrent}{count} // 0,
-        torrent_retained          => scalar @$unculled_torrents,
+        torrent_retained          => $stored - $counts->{duplicates},
+        plan                       => $plan,
         torrent_content_attempted => $torrent_content_attempted,
         torrent_metadata_extracted => $parsed,
         torrent_metadata_total     => $torrent_metadata_total,
@@ -336,9 +274,6 @@ sub _scan_common ( $self, %arg ) {
         skipped_excluded => $skipped_excluded,
         fastresume_seen  => $scan->{types}{fastresume}{count} // 0,
 
-        # DBD::SQLite::db selectrow_array failed:
-        # no such table: local_torrent_files at lib/QBTL/DB.pm line 164.
-
         total => $db->C_LOC_torrents_count( $dbh ),
 
         fastresume_stored           => $fastresume_stored,
@@ -349,7 +284,7 @@ sub _scan_common ( $self, %arg ) {
         fastresume_decode_skipped   => \%fastresume_decode_skipped,
 
        #         fastresume_total => $db->C_local_fastresume_file_count( $dbh ),
-        fastresume_total => undef,    # no LOC_fastresume inventory exists yet
+        fastresume_total => $db->C_LOC_fastresume_file_count($dbh),
 
         bt_backup_exists       => $bt_backup_exists,
         bt_backup_count_source => 'filesystem',
@@ -463,188 +398,22 @@ sub _store_fastresume_path ( $self, %arg ) {
           parse_problem => $parse->{ok} ? 0 : 1,};
 }
 
-sub _store_torrent_path ( $self, %arg ) {
-  my $db      = $arg{db};
-  my $dbh     = $arg{dbh};
-  my $path    = $arg{path};
-  my $backend = $arg{backend};
-  my $problem = $arg{problems};
-
-  my @stat = stat( $path );
-
-  if ( !@stat ) {
-    warn "STAT FAILED for $path: $!\n";
-
-    push @$problem, "stat failed for $path: $!";
-
-    return {
-            stored => 0,
-            path   => $path,};
-  }
-
-  my $result = eval {
-    $db->S_LOC_torrents_upsert(
-                                $dbh,
-                                {
-                                 path    => $path,
-                                 backend => $backend,
-                                } );
-  };
-
-  my $upsert_error = $@;
-
-  if ( $upsert_error ) {
-    warn "UPSERT EXCEPTION for $path:\n$upsert_error\n";
-
-    push @$problem, "store failed for $path: $upsert_error";
-
-    return {
-            stored => 0,
-            path   => $path,};
-  }
-
-  if ( !$result->{ok} ) {
-    require Data::Dumper;
-
-    warn "BAD UPSERT RESULT:\n" . Data::Dumper::Dumper( $result );
-
-    push @$problem, "store failed for $path";
-
-    return {
-            stored => 0,
-            path   => $path,};
-  }
-
-  return {
-          stored  => 1,
-          path    => $path,
-          size    => $stat[7],
-          mtime   => $stat[9],
-          backend => $backend,};
-}
-
-sub _whole_file_md5 ( $path ) {
-  open my $fh, '<:raw', $path
-      or die "open failed for $path: $!";
-
-  my $digest = Digest::MD5->new;
-  $digest->addfile( $fh );
-  close $fh
-      or die "close failed for $path: $!";
-
-  return $digest->hexdigest;
-}
-
-sub _pre_cull ( $self, %arg ) {
-  my $db       = $arg{db};
-  my $dbh      = $arg{dbh};
-  my $torrents = $arg{torrents};
-  my $problem  = $arg{problems};
-
-  my @candidates =
-      grep { $_->{stored} && defined $_->{path} && length $_->{path} }
-      @$torrents;
-
-  # Only files sharing a byte size can be whole-file duplicates. Hash those
-  # groups and retain one deterministic path for content inspection.
-  my %by_size;
-  push @{ $by_size{ $_->{size} // -1 } }, $_ for @candidates;
-
-  my @deduplicated;
-  my $presumed_duplicate = 0;
-
-  for my $size ( sort { $a <=> $b } keys %by_size ) {
-    my @group = sort { $a->{path} cmp $b->{path} } @{ $by_size{$size} };
-
-    if ( $size < 0 || @group < 2 ) {
-      push @deduplicated, @group;
-      next;
-    }
-
-    my %digest_keeper;
-
-    for my $torrent ( @group ) {
-      my $digest = eval { _whole_file_md5( $torrent->{path} ) };
-
-      if ( my $error = $@ ) {
-        my $reported = has_error(
-          source  => __FILE__,
-          line    => __LINE__,
-          message => $error,
-          path    => $torrent->{path},
-        );
-        push @$problem, $reported->{message} if $reported->{first};
-        push @deduplicated, $torrent;
-        next;
-      }
-
-      if ( $digest_keeper{$digest} ) {
-        $presumed_duplicate++;
-        next;
-      }
-
-      $digest_keeper{$digest} = $torrent->{path};
-      push @deduplicated, $torrent;
-    }
-  }
-
-  my $state = eval {
-    $db->C_LOC_torrent_parse_state(
-      $dbh,
-      [ map { $_->{path} } @deduplicated ],
-    );
-  };
-
-  if ( my $error = $@ ) {
-    my $reported = has_error(
-      source  => __FILE__,
-      line    => __LINE__,
-      message => $error,
-    );
-    push @$problem, $reported->{message} if $reported->{first};
-
-    return {
-      retained => \@deduplicated,
-      culled   => {
-        presumed_duplicate    => $presumed_duplicate,
-        previously_catalogued => 0,
-      },
-    };
-  }
-
-  my @retained;
-  my $previously_catalogued = 0;
-
-  for my $torrent ( @deduplicated ) {
-    my $prior = $state->{ $torrent->{path} };
-
-    # Successful prior extraction is sufficient to avoid reopening and
-    # bdecoding an already catalogued path. Prior failures are retained so
-    # permission changes or repaired files are retried on a full scan.
-    if ( $prior && $prior->{parse_ok} ) {
-      $previously_catalogued++;
-      next;
-    }
-
-    push @retained, $torrent;
-  }
-
-  return {
-    retained => \@retained,
-    culled   => {
-      presumed_duplicate    => $presumed_duplicate,
-      previously_catalogued => $previously_catalogued,
-    },
-  };
+sub _planning_cache ($dbh) {
+  return ({},{}) unless $dbh;
+  return ({},{}) unless $dbh->selectrow_array(
+    "SELECT 1 FROM sqlite_master WHERE name='schema_migrations'");
+  my ($version) = $dbh->selectrow_array('SELECT max(version) FROM schema_migrations');
+  my $cache = $version >= 17 ? $dbh->selectall_hashref(q{
+    SELECT l.path,l.hash,l.md5,l.fingerprint,l.size,l.mtime,i.parse_ok,i.parse_problem,i.torrent_name
+    FROM LOC_torrents l LEFT JOIN LOC_torrents_info_index i ON l.path=i.path
+  }, 'path') : {};
+  my $qbt = $version >= 4 ? $dbh->selectall_hashref(
+    'SELECT hash FROM API_torrents_info_index','hash') : {};
+  return ($cache,$qbt);
 }
 
 sub _store_torrent_contents ( $self, %arg ) {
-  my $db      = $arg{db};
-  my $dbh     = $arg{dbh};
-  my $path    = $arg{path};
-  my $problem = $arg{problems};
-
-  my $parse = $self->parser->parse_file( $path );
+  my ($db,$dbh,$path,$problem,$parse) = @arg{qw(db dbh path problems parse)};
 
   my $parse_result = eval {
     $db->S_LOC_torrent_parse_update(
@@ -702,17 +471,6 @@ sub _store_torrent_contents ( $self, %arg ) {
                                label    => 'metadata',
                                problems => $problem, );
 
-  if ( !$parse->{ok} ) {
-    my $error = has_error(
-                           source  => __FILE__,
-                           line    => __LINE__,
-                           message => $parse->{problem},
-                           path    => $path, );
-
-    push @$problem, $error->{message}
-        if !$error->{handled} && $error->{first};
-  }
-
   return {
     parsed        => $parse->{ok} ? 1 : 0,
     parse_problem => $parse->{ok} ? 0 : 1,
@@ -750,61 +508,6 @@ sub _parse_problem_summary ( $details ) {
       ( $a->{error_code} // 0 ) <=> ( $b->{error_code} // 0 )
           || $a->{problem} cmp $b->{problem}
     } values %summary ];
-}
-
-sub _problem_torrent_dir ( $self ) {
-  my $root = $self->{install_root};
-
-  return if !defined $root || $root eq '';
-
-  return File::Spec->catdir( $root, 'problem_torrents' );
-}
-
-sub _move_to_problem_torrents ( %arg ) {
-  my $path        = $arg{path};
-  my $destination = $arg{destination};
-
-  eval { make_path( $destination ) if !-d $destination; 1 } or return {
-                                 ok      => 0,
-                                 problem => "could not create $destination: $@",
-  };
-
-  my $name   = basename( $path );
-  my $target = File::Spec->catfile( $destination, $name );
-  my $suffix = 1;
-
-  while ( -e $target ) {
-    my ( $stem, $extension ) =
-        $name =~ /\A(.*?)([.]torrent)\z/
-        ? ( $1, $2 )
-        : ( $name, '' );
-
-    $target = File::Spec->catfile( $destination, "$stem.$suffix$extension", );
-    $suffix++;
-  }
-
-  return {
-          ok      => 0,
-          problem => "$!",}
-      if !move( $path, $target );
-
-  return {
-          ok   => 1,
-          path => $target,};
-}
-
-sub _path_is_within ( $path, $directory ) {
-  return 0 if !defined $path || !defined $directory;
-
-  my $canonical_path = File::Spec->canonpath( File::Spec->rel2abs( $path ) );
-  my $canonical_dir =
-      File::Spec->canonpath( File::Spec->rel2abs( $directory ) );
-
-  return 1 if $canonical_path eq $canonical_dir;
-
-  my $prefix = File::Spec->catdir( $canonical_dir, '' );
-
-  return index( $canonical_path, $prefix ) == 0 ? 1 : 0;
 }
 
 sub _store_observed_keys ( $self, %arg ) {
@@ -851,6 +554,8 @@ sub _store_observed_keys ( $self, %arg ) {
 
 sub _broad_excluded_reason ( $path ) {
   return if !defined $path || $path eq '';
+
+  return 'managed_queue' if $path =~ m{(?:^|/)(?:queued_for_restoration|problem_torrents)(?:/|$)}i;
 
   return 'qbt_bt_backup'
       if $path =~ m{(?:\A|/)BT_backup(?:/|\z)};

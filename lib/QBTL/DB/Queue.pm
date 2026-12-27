@@ -8,6 +8,7 @@ use Digest::MD5;
 use Encode qw( decode FB_CROAK );
 use File::Basename qw( basename dirname );
 use Fcntl qw( :flock );
+use File::Compare ();
 use File::Copy qw( move );
 use File::Spec;
 use Time::HiRes qw( stat lstat );
@@ -16,6 +17,8 @@ use QBTL::Local::Parser;
 my @queues = qw( queued_for_deletion queued_for_restoration );
 my @columns = qw( queued_filename original_path torrent_name hash md5 size
                   queued_on reason keeper_path fingerprint );
+
+sub dbh ($self) { return $self->{dbh}; }
 
 sub new ( $class, $root ) {
   die "Missing installation root\n" unless defined $root && -d $root;
@@ -94,6 +97,29 @@ sub _store ( $self, $queue, $row ) {
                    undef, @{$row}{@columns});
 }
 
+# Link exclusively before dropping the source name. If interrupted, retain
+# both names for manual review. Never overwrite a competing destination.
+sub _move_duplicate ($source,$target,$op) {
+  my $keeper = $op->{keeper_path};
+  die "Duplicate changed before relocation\n"
+    unless _fingerprint($source) eq $op->{fingerprint}
+      && _fingerprint($keeper) eq $op->{keeper_fingerprint}
+      && File::Compare::compare($source,$keeper) == 0;
+  link($source,$target) or return 0;
+  # Linking changes ctime. Verify the original device and inode instead.
+  my ($dev,$ino) = split /:/,$op->{fingerprint};
+  for my $path ($source,$target) {
+    my @st = lstat $path;
+    die "File identity changed, review both paths\n"
+      unless @st && -f _ && $st[0] == $dev && $st[1] == $ino;
+  }
+  die "Keeper changed, review both paths\n"
+    unless File::Compare::compare($target,$keeper) == 0
+      && _fingerprint($keeper) eq $op->{keeper_fingerprint};
+  unlink($source) or die "Both paths retained: $!\n";
+  return 1;
+}
+
 # Commit provenance before the move. After interruption, the next scan
 # verifies the destination digest or clears the unfulfilled reservation.
 sub move_into ( $self, $queue, $source, $target, %arg ) {
@@ -104,6 +130,10 @@ sub move_into ( $self, $queue, $source, $target, %arg ) {
   die "Queue destination already exists\n" if -e $target || -l $target;
   my $row = $self->_inspect($source);
   die "Source infohash changed\n" if $arg{hash} && ($row->{hash} // '') ne $arg{hash};
+  if (my $op = $arg{duplicate}) {
+    die "Duplicate identity mismatch\n" unless $queue eq 'queued_for_deletion'
+      && $row->{md5} eq $op->{md5} && $row->{fingerprint} eq $op->{fingerprint};
+  }
   $row->{queued_filename} = _text(basename($target));
   $row->{original_path} = _text($source);
   $row->{keeper_path} = _text($arg{keeper_path});
@@ -111,7 +141,9 @@ sub move_into ( $self, $queue, $source, $target, %arg ) {
   $row->{queued_on} = time;
   $row->{fingerprint} = 'pending';
   $self->_store($queue, $row);
-  if (!move($source, $target)) {
+  my $moved = $arg{duplicate} ? _move_duplicate($source,$target,$arg{duplicate})
+                              : move($source,$target);
+  if (!$moved) {
     my $error = $!;
     $self->{dbh}->do("DELETE FROM $queue WHERE queued_filename=? AND fingerprint='pending'",
                      undef, $row->{queued_filename});
@@ -170,11 +202,19 @@ sub _scan ( $self, $queue ) {
   return \%counts;
 }
 
-sub reconcile ($self) {
+sub reconcile ($self,%options) {
   my $dbh = $self->{dbh};
   my %report;
   for my $queue (@queues) {
     eval {
+      # A regular scan starts a fresh bin after the user removes one.
+      # Only create the leaf. Never recreate a missing installation root.
+      if ($options{create_missing}) {
+        my $dir = File::Spec->catdir($self->{root},$queue);
+        if (!-e $dir && !-l $dir) {
+          mkdir($dir,0700) || -d $dir or die "Cannot create $dir: $!\n";
+        }
+      }
       my $lock = $self->_lock($queue);
       $dbh->begin_work;
       $report{$queue} = $self->_scan($queue);

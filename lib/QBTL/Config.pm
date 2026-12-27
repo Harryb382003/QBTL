@@ -35,6 +35,9 @@ sub new ( $class, %arg ) {
               time_format => 'full',
               local_search_tool           => 'mdfind',
               torrent_pool                => undef,
+              relocation => {},
+              minimum_free_bytes => 10 * 1024 ** 3,
+              minimum_free_percent => 2,
               metadata_promoter_threshold => 20, );
 
   my $self = bless \%self, $class;
@@ -91,6 +94,26 @@ sub _load_config_file ( $self ) {
 
   my %config;
   read_config $path => %config;
+  my $size = $config{execution}{max_batch_size} // 100;
+  die "max_batch_size must be an integer from 1 to 1000\n"
+    unless $size =~ /^[1-9][0-9]*$/ && $size <= 1000;
+  $self->{max_batch_size} = 0+$size;
+
+  for my $key (qw(duplicates restoration problems consolidate)) {
+    my $value = $config{relocation}{$key} // 'no';
+    die "Invalid relocation option $key\n" unless $value =~ /^(yes|no|on|off|1|0)$/i;
+    $self->{relocation}{$key} = $value =~ /^(yes|on|1)$/i ? 1 : 0;
+  }
+  if (defined(my $percent = $config{storage}{minimum_free_percent})) {
+    die "minimum_free_percent must be between 1 and 100\n"
+      unless $percent =~ /\A\d+(?:\.\d+)?\z/ && $percent >= 1 && $percent <= 100;
+    $self->{minimum_free_percent} = 0 + $percent;
+  }
+  if (defined(my $space = $config{storage}{minimum_free_space})) {
+    my %power = ('' => 0, K => 1, M => 2, G => 3, T => 4);
+    die "Invalid minimum_free_space\n" unless $space =~ /^(\d+)\s*([KMGT]?)B?$/i;
+    $self->{minimum_free_bytes} = $1 * 1024 ** $power{uc $2};
+  }
 
   if ( exists $config{metadata}
        && defined $config{metadata}{promoter_threshold} )
@@ -170,6 +193,12 @@ sub _repo_root ( $self ) {
 
 sub time_format ( $self ) { return $self->{time_format}; }
 
+sub max_batch_size ($self) { return $self->{max_batch_size} // 100 }
+sub relocation ($self) { return $self->{relocation}; }
+sub storage_reserve ($self) {
+  return { bytes => $self->{minimum_free_bytes}, percent => $self->{minimum_free_percent} };
+}
+sub minimum_free_bytes ($self) { return $self->{minimum_free_bytes}; }
 sub torrent_pool ( $self ) { return $self->{torrent_pool}; }
 
 sub _expand_user_path ( $self, $path ) {

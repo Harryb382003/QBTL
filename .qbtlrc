@@ -27,3 +27,19 @@ promoter_threshold = 1
 
 [local]
 search_tool = mdfind
+
+# Planning preferences only. No filesystem moves are enabled.
+[relocation]
+duplicates = no
+restoration = no
+problems = no
+consolidate = no
+
+[storage]
+minimum_free_space = 10G
+minimum_free_percent = 2
+
+[execution]
+# USER BEWARE: Larger batches authorize more operations per execution.
+# Applies to newly created batches only. Valid range 1 to 1000.
+max_batch_size = 100

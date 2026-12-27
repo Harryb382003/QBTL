@@ -139,7 +139,20 @@ sub endpoint_spec ( $self, $name ) {
   return $spec{$name};
 }
 
+# Only the claimed individual task uses this path. Generic ADD requests
+# remain blocked and the retry loop in execute_request is deliberately bypassed.
+sub submit_one_file ($self,$bytes,$save) {
+  die 'Empty torrent' unless length $bytes;
+  my @form = (torrents=>[undef,'metadata.torrent',Content_Type=>'application/x-bittorrent',
+                         Content=>$bytes]);
+  push @form,savepath=>$save if length($save // '');
+  return $self->_execute_lwp_request({endpoint=>'torrents_add',method=>'POST',
+    url=>$self->endpoint('torrents_add'),form_data=>\@form});
+}
+
 sub execute_request ( $self, $request ) {
+  return {ok=>0,status=>'submission_disabled'}
+    if ($request->{endpoint} // '') eq 'torrents_add';
   if ( !$self->{ua} ) {
     return {
             ok      => 0,

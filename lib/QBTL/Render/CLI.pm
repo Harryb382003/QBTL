@@ -6,6 +6,7 @@ use feature qw( signatures );
 
 use parent 'QBTL::Render::Base';
 use File::Basename qw( basename );
+use QBTL::Process::Preflight;
 use QBTL::Util qw( epoch_time human_bytes human_duration);
 
 binmode STDOUT, ':encoding(UTF-8)';
@@ -276,7 +277,7 @@ sub init ( $self, $result ) {
     say {$out} '  torrent classified:         '
       . ( $scan->{torrent_classified} // $scan->{torrent_seen} // 0 );
     say {$out} '  Culled:';
-    say {$out} '    presumed duplicate:       '
+    say {$out} '    verified duplicates:      '
       . ( $scan->{torrent_culled}{presumed_duplicate} // 0 );
     say {$out} '    previously catalogued:      '
       . ( $scan->{torrent_culled}{previously_catalogued} // 0 );
@@ -375,6 +376,64 @@ sub local_reset ( $self, $result ) {
   return 0;
 }
 
+sub batches ($self, $rows) {
+  my $out = $self->{out};
+  say {$out} 'No batches.' unless @$rows;
+  for my $row (@$rows) {
+    say {$out} join "  ", "Plan $row->{plan_id}  $row->{category} batch $row->{batch_number}", scalar localtime($row->{created_on}),
+      "$row->{state}=$row->{n}", $row->{description};
+  }
+  return 0;
+}
+
+sub plan ($self, $plan, $reserve, $dry, $verbose) {
+  my $out = $self->{out};
+  my $summary = QBTL::Process::Preflight->summarize($plan->{items}, $reserve);
+  my $label = $dry ? ($plan->{label} // 'Dry run') : $plan->{label} // ($plan->{plan_id}
+    ? "Plan $plan->{plan_id} (".scalar(@{$plan->{batch_ids}})." new batches, ".($plan->{reused}//0)." reused tasks)"
+    : 'No new batches');
+  say {$out} $label,
+    ' — execution disabled';
+  if (my $c = $plan->{counts}) {
+    say {$out} join '  ', map { "$_=$c->{$_}" } sort keys %$c;
+    say {$out} "Already queued: $plan->{reused}" if $plan->{reused};
+    say {$out} "Skipped: $_" for @{$plan->{errors}};
+  }
+  say {$out} $plan->{restoration_note} if $plan->{restoration_note};
+  if (exists $plan->{ready}) {
+    say {$out} "$plan->{ready} of ".scalar(@{$plan->{items}})." ready, $plan->{keepers} distinct keepers";
+    for my $row (@{$plan->{items}}) {
+      next if $verbose || $row->{status} eq 'pending';
+      say {$out} "Task $row->{task_number}  $row->{status}  ".($row->{last_error} // '');
+    }
+  }
+  my %status;
+  for my $op (@{$plan->{items}}) {
+    $status{$op->{status}}++;
+    next unless $verbose;
+    say {$out} join '  ', ($op->{batch_number} ? "Plan $op->{plan_id} Batch $op->{batch_number} Task $op->{task_number}" : 'preview'), $op->{status}, $op->{action}, $op->{source_path},
+      '->', $op->{destination_path}, $op->{reason}, $op->{last_error} // '';
+    say {$out} "    keeper: $op->{keeper_path}" if $op->{keeper_path};
+  }
+  say {$out} join '  ', map { "$_=$status{$_}" } sort keys %status;
+  for my $action (sort keys %{$summary->{actions}}) {
+    my $a = $summary->{actions}{$action};
+    say {$out} "  $action  $a->{count} files  ", human_bytes($a->{bytes});
+  }
+  say {$out} "Planned: $summary->{count} files, ", human_bytes($summary->{bytes}),
+    ", largest ", human_bytes($summary->{largest}),
+    ", cross-volume ", human_bytes($summary->{cross});
+  for my $v (values %{$summary->{volumes}}) {
+    my $free = defined $v->{free} ? human_bytes($v->{free}) : 'unknown';
+    say {$out} join(', ', @{$v->{directories}}), " — space $v->{state}: free $free",
+      ", transfer estimate ", human_bytes($v->{required}),
+      defined $v->{reserve}
+        ? ", reserve " . human_bytes($v->{reserve}) . " ($v->{basis}), usable " . human_bytes($v->{usable})
+        : ", reserve unknown";
+  }
+  return 0;
+}
+
 sub local_scan ( $self, $result ) {
   my $out = $self->{out};
 
@@ -422,7 +481,7 @@ $result->{backend} // 'unknown' );
   say {$out} '  torrent classified:         '
     . ( $result->{torrent_classified} // $result->{torrent_seen} // 0 );
   say {$out} '  Culled:';
-  say {$out} '    presumed duplicate:       '
+  say {$out} '    verified duplicates:      '
     . ( $result->{torrent_culled}{presumed_duplicate} // 0 );
   say {$out} '    previously catalogued:      '
     . ( $result->{torrent_culled}{previously_catalogued} // 0 );
@@ -1241,25 +1300,9 @@ sub qbt_add ( $self, $result ) {
     return 1;
   }
 
-  say {$out} 'qBT add complete.';
-  say {$out} '  hash:    ' . ( $result->{hash} // '' );
-  say {$out} '  torrent: ' . ( $result->{torrent_path} // '' );
-
-  if ( defined $result->{used_savepath} && $result->{used_savepath} ne '' ) {
-    say {$out} '  savepath: ' . $result->{used_savepath};
-  } else {
-    say {$out} '  savepath: qBT default';
-  }
-
-  if ( $result->{search} && $result->{search}{searched} ) {
-    my $found = $result->{search}{found_path} // '(not found)';
-    say {$out} '  payload:  ' . $found;
-
-    if ( $result->{search}{match_kind} ) {
-      say {$out} '  matched via:   ' . $result->{search}{match_kind};
-    }
-  }
-
+  my $verb = $result->{reused} ? 'Reused' : 'Queued';
+  my $group = $result->{add_batch_id} // "-";
+  say {$out} "$verb ADD task $result->{id}, batch $group ($result->{purpose}, $result->{status}) $result->{hash}. Queued only.";
   return 0;
 }
 

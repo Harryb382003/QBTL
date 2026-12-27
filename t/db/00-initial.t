@@ -41,7 +41,7 @@ is( $dbh->selectrow_array( 'PRAGMA foreign_keys' ),
 
 my @migration_files = $db->migration_files;
 
-is( scalar @migration_files, 16, 'Sixteen migrations discovered', );
+is( scalar @migration_files, 18, 'Eighteen migrations discovered', );
 
 like( $migration_files[0], qr{001_initial[.]sql\z},
       'initial migration discovered first', );
@@ -87,7 +87,7 @@ like( $migration_files[14],
 like( $migration_files[15], qr{016_installation[.]sql\z},
       'installation migration discovered Sixteenth', );
 
-is( $db->migrate( $dbh ), 16, 'Sixteen migrations executed', );
+is( $db->migrate( $dbh ), 18, 'Eighteen migrations executed', );
 
 my $table_name = $dbh->selectrow_array(
   q{
@@ -107,7 +107,7 @@ my $migration_count = $dbh->selectrow_array(
   }
 );
 
-is( $migration_count, 16, 'migrations recorded exactly once', );
+is( $migration_count, 18, 'migrations recorded exactly once', );
 
 is( $db->migrate( $dbh ), 0, 'all migrations skipped after application', );
 
@@ -171,7 +171,7 @@ my $recorded_versions = $dbh->selectcol_arrayref(
 );
 
 is( $recorded_versions,
-    [ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 ],
+    [ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 ],
     'applied migration versions recorded in order', );
 
 $dbh->disconnect;

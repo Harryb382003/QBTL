@@ -12,6 +12,9 @@ use QBTL::QBT::API;
 use QBTL::Config;
 use QBTL::DB;
 use QBTL::DB::Queue;
+use QBTL::DB::Execution;
+use Getopt::Long ();
+use Encode qw( decode FB_CROAK );
 use QBTL::Help;
 use QBTL::Install::Setup;
 use QBTL::Process::Local;
@@ -227,10 +230,29 @@ sub _installer ( $self ) {
   return $self->{installer};
 }
 
+# Fetch current membership without refreshing the operational DB, including
+# during dry runs. A missing client must not launch an interactive retry.
+sub _inventory_client ($self) {
+  my $api = QBTL::QBT::API->new(
+    base_url => $self->{config}->qbt_url, timeout => 12,
+    break_point => sub { return {ok=>0} },
+    $self->{qbt_ua} ? (ua=>$self->{qbt_ua}) : (),
+  );
+  return QBTL::Process::QBT->new(api=>$api);
+}
+
+sub _live_inventory ($self) {
+  return $self->_inventory_client->live_inventory;
+}
+
 sub local ( $self ) {
   $self->{local} //=
       QBTL::Process::Local->new(
                               db_path           => $self->{config}->db_path,
+                              live_inventory => sub { $self->_live_inventory },
+                              max_batch_size => $self->{config}->max_batch_size,
+                              pool => $self->{config}->torrent_pool,
+                              options => $self->{config}->relocation,
                               install_root      =>
 $self->{config}->installation_root,
                               search_tool       =>
@@ -266,8 +288,8 @@ sub _qbtl_home ( $self ) {
   return $db_path;
 }
 
-sub _reconcile_queues ( $self, $root, $verbose = 0 ) {
-  my $report = eval { QBTL::DB::Queue->new($root)->reconcile };
+sub _reconcile_queues ( $self, $root, $verbose = 0, %options ) {
+  my $report = eval { QBTL::DB::Queue->new($root)->reconcile(%options) };
   if (!$report) {
     warn "Queue audit deferred: $@";
     return 1;
@@ -286,9 +308,249 @@ sub _reconcile_queues ( $self, $root, $verbose = 0 ) {
   return $failed;
 }
 
+sub _plan_scan ($self, $mode, @argv) {
+  my %options;
+  my ($dry,$verbose,$off,$cached);
+  my $parser = Getopt::Long::Parser->new(config=>[qw(no_auto_abbrev no_ignore_case)]);
+  my $ok = $parser->getoptionsfromarray(\@argv,
+    'cached'=>\$cached, 'dry-run'=>\$dry, 'verbose'=>\$verbose, 'no-relocate'=>\$off,
+    map { ($_ => \$options{$_}) } qw(duplicates problems restoration consolidate));
+  die "Usage: qbtl local $mode [PATH] [--cached] [--dry-run] [--verbose] [--duplicates|--problems|--restoration|--consolidate]\n"
+    unless $ok && @argv <= 1;
+  %options = %{$self->{config}->relocation} unless grep { $_ } values %options;
+  %options = () if $off;
+  my $path = shift @argv;
+  $path = decode('UTF-8',$path,FB_CROAK) if defined $path && !utf8::is_utf8($path);
+  $self->_reconcile_queues($self->{config}->installation_root, 0, create_missing=>1) unless $dry || $cached;
+  my $result = $self->local->$mode(
+    path=>$path, options=>\%options, dry_run=>$dry, cached=>$cached,
+    threshold=>$self->{config}->metadata_promoter_threshold);
+  my $plan = $result->{plan};
+  $self->{renderer}->local_scan($result) unless $result->{dry_run} || $result->{cached};
+  return 1 unless $plan;
+  $self->{renderer}->plan($plan, $self->{config}->storage_reserve, $dry, $verbose);
+  return $result->{ok} && !@{$plan->{errors}} ? 0 : 1;
+}
+
+sub _execute_add ($self,$scope,$id) {
+  my $queue = QBTL::DB::Execution->new($self->{config}->installation_root,$self->{config}->max_batch_size);
+  my $db = QBTL::DB->new(db_path=>$self->{config}->db_path);
+  my $dbh = $db->connect->{dbh};
+  $db->migrate($dbh);
+  my $client = $self->_inventory_client;
+  if ($scope eq 'batch') {
+    # Snapshot membership once. Each task still gets its own live check,
+    # atomic claim and durable result before the next upload starts.
+    my ($done,$skipped,$failed) = (0,0,0);
+    for my $row (@{$queue->add_batch_rows($id)}) {
+      if ($row->{status} !~ /^(pending|deferred)$/ || defined $row->{attempted_on}) {
+        ++$skipped;
+        ++$failed if $row->{status} =~ /^(running|unconfirmed)$/;
+        next;
+      }
+      if (my $why=QBTL::DB::Volumes::blocked($queue,'add',$row)) {
+        say "ADD task $row->{id}: $why";
+        ++$skipped;
+        next;
+      }
+      my $result = $queue->execute_add_task($row->{id},$client,$db,$dbh);
+      say "ADD task $row->{id}: $result->{message}";
+      $result->{ok} ? ++$done : ++$failed;
+    }
+    say "ADD batch $id: $done newly completed, $skipped skipped, $failed need review.";
+    return $failed ? 1 : 0;
+  }
+  my $result = $queue->execute_add_task($id,$client,$db,$dbh);
+  say "ADD task $id: $result->{message}";
+  return $result->{ok} ? 0 : 1;
+}
+
+sub _add_queue_cli ($self,$cmd='list',@args) {
+  if (($cmd eq 'task' || $cmd eq 'batch') && @args && $args[0] =~ /^\d+$/) {
+    my $id = shift @args;
+    return $self->_execute_add($cmd,$id) unless @args;
+    die "Usage: qbtl queue add $cmd ID --dry-run\n"
+      unless @args == 1 && $args[0] eq '--dry-run';
+    my $rows = QBTL::DB::Execution->preview_add($self->{config}->installation_root,
+      $cmd,$id,sub { $self->_live_inventory });
+    say "ADD dry run (submission disabled)";
+    my $ready = 0;
+    for my $row (@$rows) {
+      my $group = $row->{add_batch_id} // '-';
+      say "Task $row->{id}  Batch $group  $row->{purpose}  $row->{preview}";
+      say "  $row->{reason}" if defined $row->{reason};
+      say "  Infohash: $row->{hash}";
+      say "  Source: $row->{source_path}";
+      say "  Live total_size: $row->{total_size}" if defined $row->{total_size};
+      next unless $row->{preview} eq 'ready';
+      ++$ready;
+      say "  Save path: $row->{save_path}" if defined $row->{save_path};
+    }
+    say "$ready of ".scalar(@$rows)." ready. No submissions or queue changes.";
+    return $ready == @$rows ? 0 : 1;
+  }
+  my $batch = $cmd eq 'batch';
+  if ($batch) {
+    $cmd = shift @args // 'list';
+    die "Usage: qbtl queue add batch [list | create TASK_ID ... | show ID | check ID | cancel ID]\n"
+      unless ($cmd eq 'list' && !@args)
+        || ($cmd eq 'create' && @args && !grep { !/^\d+$/ } @args)
+        || ($cmd =~ /^(show|check|cancel)$/ && @args == 1 && $args[0] =~ /^\d+$/);
+  } else {
+    die "Usage: qbtl queue add [list | show ID | check ID | cancel ID | from-batch ID]\n"
+      unless ($cmd eq 'list' && !@args) ||
+        ($cmd =~ /^(show|check|cancel|from-batch)$/ && @args == 1 && $args[0] =~ /^\d+$/);
+  }
+  my $q = QBTL::DB::Execution->new($self->{config}->installation_root,$self->{config}->max_batch_size);
+  my $id = $args[0];
+  if ($batch && $cmd eq 'create') {
+    my $numbers = $q->create_add_batches(@args);
+    say "ADD batches ".join(", ",@$numbers)." created with ".scalar(@args)." tasks.";
+    return 0;
+  }
+  if ($batch && $cmd eq 'list') {
+    say "Plan  ADD batch  Total  Pending  Deferred  Stale  Cancelled  Running  Completed  Unconfirmed  Held";
+    for my $b (@{$q->add_batches}) {
+      printf "%4d  %9d  %5d  %7d  %8d  %5d  %9d  %7d  %9d  %11d  %4d\n", @$b{qw(plan_id add_batch_id total pending deferred stale cancelled running completed unconfirmed held)};
+    }
+    return 0;
+  }
+  if ($batch && $cmd eq 'cancel') {
+    my $n = $q->cancel_add_batch($id);
+    say "Cancelled $n active tasks in ADD batch $id.";
+    return 0;
+  }
+  if ($cmd eq 'cancel') {
+    $q->cancel_add($id);
+    say "ADD $id cancelled.";
+    return 0;
+  }
+  if ($cmd eq 'from-batch') {
+    my $results = $q->queue_repairs($q->batch_key("restoration",$id),eval { $self->_live_inventory });
+    my $failed = 0;
+    $failed += $self->{renderer}->qbt_add($_) for @$results;
+    say scalar(@$results)." restoration tasks reviewed, $failed rejected.";
+    return $failed ? 1 : 0;
+  }
+  my $rows = $batch
+    ? ($cmd eq 'check' ? $q->check_add_batch($id,eval { $self->_live_inventory }) : $q->add_batch_rows($id))
+    : $cmd eq 'check' ? [$q->check_add($id,eval { $self->_live_inventory })]
+                             : $q->add_tasks($id);
+  if ($batch && !@$rows) {
+    say "ADD batch $id: all tasks transferred.";
+    return 0;
+  }
+  die "Unknown ADD task $id\n" if defined $id && !@$rows;
+  say "ADD queue";
+  for my $row (@$rows) {
+    my $group = $row->{add_batch_id} // '-';
+    say join '  ', "Task $row->{id}", "Batch $group", grep {defined && length} @$row{qw(status purpose hash source_path reason)};
+    say "  Save path: $row->{save_path}" if $cmd eq 'show' && defined $row->{save_path};
+  }
+  return 0;
+}
+
+sub _queue_cli ($self, @args) {
+  if (@args && $args[0] eq 'volume_offline') {
+    shift @args;
+    my $name = shift @args;
+    $name = decode('UTF-8',$name,FB_CROAK) if defined $name && !utf8::is_utf8($name);
+    $name = undef if defined $name && $name eq 'list' && !@args;
+    die "Holding queues are inspection only. Use volume_offline NAME batch NUMBER\n"
+      if @args && !(@args==2 && $args[0] eq 'batch' && $args[1]=~/^\d+$/);
+    my $cfg=$self->{config};
+    my $q=QBTL::DB::Execution->new($cfg->installation_root,$cfg->max_batch_size);
+    die "Volume inventory unavailable\n" unless $q->{mounts};
+    return QBTL::DB::Volumes::report($q,$q->{mounts},$name,$args[1]);
+  }
+  if (@args == 3 && $args[0] eq 'duplicates' && $args[1] =~ /^(task|batch)$/ && $args[2] =~ /^\d+$/) {
+    my $cfg = $self->{config};
+    my $queue = QBTL::DB::Execution->new($cfg->installation_root,$cfg->max_batch_size);
+    if ($args[1] eq 'batch') {
+      my $result = $queue->execute_duplicate_batch($cfg,$args[2]);
+      say $_ for @{$result->{review}};
+      my $review = scalar @{$result->{review}};
+      say "$result->{held} skipped due to volume availability." if $result->{held};
+      say "Duplicate batch $args[2]: $result->{moved} moved, $result->{skipped} skipped, $review need review.";
+      return $review ? 1 : 0;
+    }
+    my ($exit,$message) = $queue->execute_duplicate($cfg,$args[2]);
+    say "Duplicate task $args[2]: $message";
+    return $exit;
+  }
+  if (@args && $args[0] eq 'add') {
+    shift @args;
+    return $self->_add_queue_cli(@args);
+  }
+  my $cmd = shift @args // 'list';
+  if ($cmd eq 'execute' || $cmd eq 'resume') {
+    warn "Execution disabled. No files moved.\n";
+    return 2;
+  }
+  return $self->{renderer}->help(QBTL::Help->topic('queue')) if $cmd eq 'help';
+  my $verbose = @args && $args[-1] eq '--verbose' ? pop @args : 0;
+  my $usage = "Usage: qbtl queue list | plan list | plan show ID | CATEGORY list|batch ID|task ID|check ID|cancel ID\n";
+  my $queue = QBTL::DB::Execution->new($self->{config}->installation_root,$self->{config}->max_batch_size);
+  return $self->{renderer}->batches($queue->batches) if $cmd eq 'list' && !@args;
+  my $op = shift @args // 'list';
+  my $num = shift @args;
+  die $usage if @args || ($op eq 'list' ? defined $num : !defined($num) || $num !~ /^\d+$/);
+  if ($cmd eq 'plan') {
+    die $usage unless $op eq 'list' || $op eq 'show';
+    my $plans = $queue->plans($num);
+    die "Unknown plan $num\n" if defined $num && !@$plans;
+    for my $p (@$plans) {
+      say "Plan $p->{plan_id}  $p->{category}  batches=$p->{batches}  tasks=$p->{tasks}  pending=$p->{pending}  completed=$p->{completed}  held=$p->{held}  limit=$p->{batch_size}  $p->{description}";
+    }
+    return 0;
+  }
+  die $usage unless $cmd =~ /^(duplicates|problems|restoration|consolidate)$/;
+  return $self->{renderer}->batches([grep { $_->{category} eq $cmd } @{$queue->batches}]) if $op eq 'list';
+  die $usage unless $op =~ /^(task|batch|show|check|cancel)$/;
+  my $id = $op eq 'task' ? $queue->task_batch_key($cmd,$num) : $queue->batch_key($cmd,$num);
+  if ($op eq 'cancel') {
+    $queue->cancel($id);
+    say "$cmd batch $num cancelled. No files moved.";
+    return 0;
+  }
+  my $rows = $op eq 'check' ? $queue->check($id,$self->{config}->storage_reserve,
+    sub { $self->_live_inventory }) : $queue->rows($id);
+  if (!@$rows) {
+    say "$cmd batch $num: all tasks transferred.";
+    return 0;
+  }
+  $rows = [grep { $_->{task_number} == $num } @$rows] if $op eq 'task';
+  return $self->{renderer}->plan({items=>$rows,label=>"Plan $rows->[0]{plan_id} $cmd $op $num"},
+    $self->{config}->storage_reserve,0,$verbose || $op eq 'task');
+}
+
+
 sub run_cli ( $self, @argv ) {
   my $cmd = shift @argv // 'help';
 
+  if ($cmd eq 'queue' && @argv>=2 && $argv[0] eq 'duplicates' && $argv[1] eq 'direct') {
+    require QBTL::DB::Direct;
+    if (@argv==3 && $argv[2] eq 'review') {
+      QBTL::DB::Direct->review($self->{config});
+      return 0;
+    }
+    die "Expected direct review or direct batch ID REVIEW_DIR --dry-run|--permanently-delete\n"
+      unless @argv==6 && $argv[2] eq 'batch' && $argv[5] =~ /^(--dry-run|--permanently-delete)$/;
+    return QBTL::DB::Direct->batch($self->{config},$argv[4],$argv[3],$argv[5] eq '--permanently-delete');
+  }
+  if ($cmd eq 'queue' && @argv >= 4 && $argv[0] eq 'duplicates'
+      && $argv[1] =~ /^(task|batch)$/ && $argv[2] =~ /^\d+$/ && $argv[3] eq '--dry-run') {
+    die "Unexpected preview arguments\n" unless @argv == 4 || (@argv == 5 && $argv[4] eq '--verbose');
+    my $plan = QBTL::DB::Execution->duplicate_relocation($self->{config},@argv[1,2]);
+    $self->{renderer}->plan($plan,$self->{config}->storage_reserve,1,@argv == 5 || $argv[1] eq 'task');
+    return $plan->{ready} == @{$plan->{items}} ? 0 : 1;
+  }
+  if (grep { $_ eq '--dry-run' } @argv) {
+    return $self->_queue_cli(@argv) if $cmd eq 'queue' && @argv == 4
+      && $argv[0] eq 'add' && $argv[1] =~ /^(task|batch)$/ && $argv[2] =~ /^\d+$/ && $argv[3] eq '--dry-run';
+    die "--dry-run requires local scan, local refresh or queue add task/batch ID\n"
+      unless $cmd eq 'local' && $argv[0] =~ /^(scan|refresh)$/;
+  }
   if ( $cmd eq 'help' ) {
     my $topic = shift @argv;
 
@@ -296,12 +558,22 @@ sub run_cli ( $self, @argv ) {
       return $self->{renderer}->help_all( QBTL::Help->all );
     }
 
-    return $self->{renderer}->help( QBTL::Help->topic( 'main' ) );
+    return $self->{renderer}->help( QBTL::Help->topic( $topic // 'main' ) );
   }
 
   my $root = $self->{config}->installation_root;
+  return $self->_queue_cli(@argv) if $cmd eq 'queue';
+  if ($cmd eq 'local' && @argv && $argv[0] =~ /^(scan|refresh)$/) {
+    my $mode = shift @argv;
+    return $self->_plan_scan($mode, @argv);
+  }
+  if ($cmd eq 'qbt' && @argv && $argv[0] eq 'export-dedupe') {
+    warn "Relocation disabled. Use qbtl local scan --dry-run to review the plan.\n";
+    return 2;
+  }
   return $self->_reconcile_queues($root, 1) if $cmd eq 'audit';
-  $self->_reconcile_queues($root) if $cmd ne 'setup' && -d $root;
+  $self->_reconcile_queues($root) if $cmd ne 'setup' && -d $root
+    && !($cmd eq 'qbt' && ($argv[0] // '') eq 'add');
 
   if ( $cmd eq 'db' ) {
     my $subcmd = shift @argv // 'help';
@@ -337,36 +609,6 @@ sub run_cli ( $self, @argv ) {
     )
   );
 }
-
-    if ( $subcmd eq 'scan' ) {
-      my $path = shift @argv;
-
-      return $self->_run_timed_cli(
-        sub {
-          return
-            $self->{renderer}->local_scan(
-                    $self->local->scan(
-                      path      => $path,
-                      threshold => $self->{config}->metadata_promoter_threshold,
-                    ) );
-        }
-      );
-    }
-
-    if ( $subcmd eq 'refresh' ) {
-      my $path = shift @argv;
-
-      return $self->_run_timed_cli(
-        sub {
-          return
-            $self->{renderer}->local_scan(
-                    $self->local->refresh(
-                      path      => $path,
-                      threshold => $self->{config}->metadata_promoter_threshold,
-                    ) );
-        }
-      );
-    }
 
     if ( $subcmd eq 'summary' ) {
       return $self->{renderer}->local_summary( $self->local->summary );
@@ -522,7 +764,7 @@ sub run_cli ( $self, @argv ) {
     if ( $subcmd eq 'add' ) {
       my $input = shift @argv;
 
-      if ( !defined $input || $input eq '' ) {
+      if ( @argv || !defined $input || $input eq '' ) {
         return $self->{renderer}->help( QBTL::Help->topic( 'qbt' ) );
       }
 
@@ -539,22 +781,10 @@ sub run_cli ( $self, @argv ) {
         );
       }
 
-      my $migration = $db->migrate( $connect->{dbh} );
-
-      if ( !$migration->{ok} ) {
-        $connect->{dbh}->disconnect;
-
-        return $self->{renderer}->qbt_add(
-          {
-            ok       => 0,
-            action   => 'qbt_add',
-            problems => [ { error => 'database schema update failed' } ],
-          }
-        );
-      }
+      $db->migrate($connect->{dbh});
 
       my $api = QBTL::QBT::API->new(
-                               base_url => $self->{config}->qbt_url,
+                               base_url => $self->{config}->qbt_url, timeout=>12, break_point=>sub { return {ok=>0} },
                                $self->{qbt_ua} ? ( ua => $self->{qbt_ua} ) : (),
       );
       my $process = QBTL::Process::QBT->new(
@@ -567,22 +797,13 @@ $self->{config}->local_search_tool,
                                   dbh         => $connect->{dbh},
                                   db          => $db,
                                   input       => $input,
+                                  queue       => QBTL::DB::Execution->new($root,$self->{config}->max_batch_size),
                                   search_tool => $self->{config}->local_search_tool,
       );
 
       $connect->{dbh}->disconnect;
 
       return $self->{renderer}->qbt_add($result);
-    }
-
-    if ( $subcmd eq 'export-dedupe' ) {
-      return $self->_run_timed_cli(
-        sub {
-          return $self->{renderer}->qbt_export_dedupe(
-            $self->_qbt_export_dedupe_result,
-          )
-        }
-      );
     }
 
     if ( $subcmd eq 'info' ) {

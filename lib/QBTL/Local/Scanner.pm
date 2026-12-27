@@ -77,17 +77,18 @@ whole filesystem'
     my $suffix = _suffix_for_type( $kind );
     my @path;
 
-    open my $fh, '-|', $find, $path, '-type', 'f', '-iname', "*.$suffix"
+    open my $fh, '-|', $find, $path, '-type', 'f', '-iname', "*.$suffix", '-print0'
         or do {
       push @problem, "find failed for .$suffix: $!";
       next;
         };
 
+    local $/ = "\0";
     while ( my $found = <$fh> ) {
       chomp $found;
       next if $found eq '';
 
-      push @path, File::Spec->rel2abs( $found );
+      push @path, File::Spec->rel2abs( decode('UTF-8', $found, 1) );
     }
 
     close $fh
@@ -206,7 +207,7 @@ sub _mdfind_torrents ( $self, %arg ) {
   for my $kind ( @type ) {
     my $suffix = _suffix_for_type( $kind );
     my $query  = qq{kMDItemFSName == "*.$suffix"cd};
-    my @cmd    = ( $mdfind );
+    my @cmd    = ( $mdfind, '-0' );
 
     if ( defined $path && $path ne '' ) {
       push @cmd, '-onlyin', $path;
@@ -222,6 +223,7 @@ sub _mdfind_torrents ( $self, %arg ) {
       next;
         };
 
+    local $/ = "\0";
     while ( my $found = <$fh> ) {
       chomp $found;
       next if $found eq '';

@@ -9,6 +9,55 @@ use JSON::PP       ();
 use File::Basename qw( dirname );
 use File::Spec;
 
+# An indexed row is a snapshot. Only the live client can establish membership.
+sub qbt_info_by_hash ($self, $dbh, $hash) {
+  return $dbh->selectrow_hashref(
+    'SELECT * FROM API_torrents_info_index WHERE hash=?', undef, lc $hash);
+}
+
+sub update_qbt_last ($self, $dbh, %arg) {
+  my $hash = lc($arg{hash} // die 'hash required');
+  my $value = $arg{caller} // die 'caller required';
+  $value .= ": $arg{error}" if length($arg{error} // '');
+  return 0 + $dbh->do('UPDATE API_torrents_info_index SET qbt_last=? WHERE hash=?',
+                       undef, $value, $hash);
+}
+
+my $local_select = q{
+  SELECT i.*, l.fingerprint, l.md5, l.size, l.mtime
+  FROM LOC_torrents l JOIN LOC_torrents_info_index i
+    ON i.path=l.path AND i.hash IS l.hash
+};
+
+sub local_torrent_file_by_path ($self, $dbh, $path) {
+  my $row = $dbh->selectrow_hashref("$local_select WHERE l.path=?", undef, $path);
+  _legacy_identity($row) if $row;
+  return $row;
+}
+
+# Before migration 017 the scan stored no filesystem fingerprint. Capture
+# it in memory only. The ADD check still reparses and matches the infohash.
+sub _legacy_identity ($row) {
+  require QBTL::Process::Plan;
+  $row->{fingerprint} //= QBTL::Process::Plan::fingerprint($row->{path});
+}
+
+sub best_local_torrent_file_for_hash ($self, $dbh, $hash) {
+  require QBTL::Process::Plan;
+  require QBTL::Local::Parser;
+  my $parser = QBTL::Local::Parser->new;
+  my $rows = $dbh->selectall_arrayref("$local_select WHERE l.hash=? AND i.parse_ok=1",
+                                     {Slice=>{}}, lc $hash);
+  for my $row (sort { QBTL::Process::Plan::_rank($a) <=> QBTL::Process::Plan::_rank($b)
+                       || $a->{path} cmp $b->{path} } @$rows) {
+    next if $row->{path} =~ m{/(?:BT_backup|queued_for_deletion|problem_torrents)/}i;
+    _legacy_identity($row);
+    return $row if QBTL::Process::Plan::valid_source($parser,$row);
+  }
+  return undef;
+}
+
+
 #--------------------------------------------------------------------------
 # Construction / connection
 #--------------------------------------------------------------------------
@@ -94,6 +143,9 @@ sub migrate ( $self, $dbh ) {
     $dbh->begin_work;
 
     eval {
+      # Older migrations contain obsolete trailing statements.
+      local $dbh->{sqlite_allow_multiple_statements} =
+          $sql =~ /\A-- multi-statement migration/ ? 1 : 0;
       $dbh->do( $sql );
 
       $dbh->do(
@@ -205,7 +257,7 @@ sub C_LOC_torrent_metadata_count ( $self, $dbh ) {
 
 sub C_LOC_fastresume_file_count ( $self, $dbh ) {
   my ( $count ) =
-      $dbh->selectrow_array( 'SELECT COUNT(*) FROM local_fastresume_files' );
+      $dbh->selectrow_array( 'SELECT COUNT(*) FROM LOC_torrents_fastresume' );
 
   return $count // 0;
 }
@@ -901,6 +953,12 @@ SQL
   }
 
   return $stored;
+}
+
+sub update_local_fastresume_parse ($self, $dbh, $row) {
+  $dbh->do('UPDATE LOC_torrents_fastresume SET hash=?,parse_ok=?,parse_problem=? WHERE path=?',
+           undef, @{$row}{qw(hash parse_ok parse_problem path)});
+  return {ok=>1};
 }
 
 sub S_LOC_torrents_fastresume ( $self, $dbh, %arg ) {

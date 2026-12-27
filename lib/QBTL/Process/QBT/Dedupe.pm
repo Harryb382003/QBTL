@@ -1118,6 +1118,11 @@ sub _copy_downloaded_to_completed ( $self, %arg ) {
          };
 }
 
+# Export repair preserves the completed copy and fills the gap in Downloaded.
+# In ce131ca (ExportDedupe.pm), a completed-only hash was explicitly assigned
+# to this repair so it would not also be reported as missing from qBittorrent.
+# Downloaded alone is valid. The reverse helper historically required separate
+# evidence of completion. Whether to retain that extra repair is undecided.
 sub _copy_completed_to_downloaded ( $self, %arg ) {
   my $db                = $arg{db};
   my $dbh               = $arg{dbh};
@@ -2373,6 +2378,13 @@ sub _global_keeper_score ( $self, $row, %arg ) {
   return $score;
 }
 
+# Historical intent, documented by t/dedupe-global-keeper-placement.t in
+# 4c23261 before the rewrite removed that test: after export repair, either
+# export folder can satisfy a hash. Only if neither has a keeper do we stage
+# one loose copy of a currently loaded torrent in queued_for_restoration.
+# The test expected the staged path in the API add queue. It did not establish
+# when or why to re-add an already loaded torrent. This remains unfinished.
+# This queue is separate from restoring a discarded file to its original path.
 sub _canonicalize_scanned_torrents ( $self, %arg ) {
   my $db              = $arg{db};
   my $dbh             = $arg{dbh};

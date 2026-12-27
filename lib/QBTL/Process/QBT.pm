@@ -10,6 +10,7 @@ use File::Spec;
 
 use QBTL::QBT::API;
 use QBTL::Search::Spotlight;
+use QBTL::Process::Plan;
 
 sub new ( $class, %arg ) {
   $arg{api} //= QBTL::QBT::API->new;
@@ -141,6 +142,25 @@ sub info ( $self, %params ) {
   return $self->_API_torrents_fetch( 'info', params => \%params );
 }
 
+sub live_inventory ($self,%params) {
+  my $response = $self->info(%params);
+  return undef unless $response->{ok};
+  my $rows = $response->{rows};
+  # info() also returns [] for malformed JSON. Never treat that as an
+  # authoritative empty client. LWP may already have decoded UTF-8.
+  if (!@$rows) {
+    my $body = $response->{result}{body} // '';
+    $rows = eval { JSON::PP->new->utf8(!utf8::is_utf8($body))->decode($body) };
+    return undef unless ref($rows) eq 'ARRAY';
+  }
+  my %live;
+  for my $row (@$rows) {
+    return undef unless ref($row) eq 'HASH' && ($row->{hash} // '') =~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/i;
+    $live{lc $row->{hash}} = {total_size=>$row->{total_size},save_path=>$row->{save_path}};
+  }
+  return \%live;
+}
+
 sub files ( $self, $hash ) {
   return $self->_API_torrents_fetch( 'files', hash => $hash );
 }
@@ -193,6 +213,16 @@ sub refresh_API_torrents_metadata ( $self, %arg ) {
             {error => 'qBittorrent torrents/info request failed'},
           ],}
       if !$info->{ok};
+
+  # A targeted refresh must never overwrite unrelated rows if the API
+  # ignores the filter, returns an empty array or sends malformed data.
+  my $only = $arg{info_params}{hashes};
+  if (defined $only && $only !~ /[|]/) {
+    my $rows = $info->{rows};
+    return $reject->('Expected exactly the requested infohash')
+      unless ref($rows) eq 'ARRAY' && @$rows == 1 && ref($rows->[0]) eq 'HASH'
+        && ($rows->[0]{hash} // '') eq $only;
+  }
 
   my $info_store = $db->S_API_torrents_refresh(
     db         => $db,
@@ -492,112 +522,47 @@ sub with_qbt_log_context ( $self, %arg ) {
           log_count     => scalar @{$log_entries},};
 }
 
-sub add ( $self, %arg ) {
-  my $db     = $arg{db}    // die 'db is required';
-  my $dbh    = $arg{dbh}   // die 'dbh is required';
-  my $input  = $arg{input} // die 'add input is required';
-  my $search = $arg{search_tool} // $self->{search_tool} // 'mdfind';
-
-  my $target =
-      $self->_resolve_add_target(
-                                  dbh   => $dbh,
-                                  db    => $db,
-                                  input => $input, );
-
-  return $target if !$target->{ok};
-
-  my $hash    = $target->{hash};
-  my $torrent = $target->{torrent};
-  my $qbt_row = $db->qbt_info_by_hash( $dbh, $hash );
-
-  if (    $qbt_row
-       && ( $qbt_row->{current_qbt} // 0 )
-       && defined $qbt_row->{total_size}
-       && $qbt_row->{total_size} != -1 )
-  {
-    return {
-            ok      => 1,
-            action  => 'qbt_add',
-            status  => 'already_loaded_running',
-            message => 'Torrent already loaded and running',
-            hash    => $hash,
-            target  => $target,};
+# This entry point only plans work. A repair must never silently turn
+# into a fresh download if the user removes the torrent in qBittorrent.
+sub add ($self,%arg) {
+  my $target = $self->_resolve_add_target(%arg);
+  return $target unless $target->{ok};
+  my $hash = lc $target->{hash};
+  my $live = eval { $self->live_inventory(hashes=>$hash) };
+  return {ok=>0,problems=>[{error=>'Cannot determine ADD purpose while offline'}]}
+    unless defined $live && !grep { $_ ne $hash } keys %$live;
+  my $current = $live->{$hash};
+  if ($current && !QBTL::Process::Plan::needs_metadata($current)) {
+    return {ok=>0,problems=>[{error=>'Missing or invalid total_size'}]}
+      unless ($current->{total_size} // '') =~ /\A[0-9]+\z/;
+    return {ok=>1,status=>'already_loaded_running',message=>'Already loaded with metadata. No ADD queued.'};
   }
-
-  my $loaded_broken =
-         $qbt_row
-      && ( $qbt_row->{current_qbt} // 0 )
-      && defined $qbt_row->{total_size}
-      && $qbt_row->{total_size} == -1 ? 1 : 0;
-
-  my $search_result =
-      $self->_search_payload_root( torrent     => $torrent,
-                                   search_tool => $search, );
-
-  my %add_param;
-  my $used_path;
-
-  if ( $loaded_broken ) {
-    if ( $search_result->{suggested_savepath} ) {
-      $used_path = $search_result->{suggested_savepath};
-      $add_param{savepath} = $used_path;
-    } elsif ( defined $qbt_row->{save_path} && $qbt_row->{save_path} ne '' ) {
-      $used_path = $qbt_row->{save_path};
-      $add_param{savepath} = $used_path;
-    }
-  } else {
-    if ( $search_result->{suggested_savepath} ) {
-      $used_path = $search_result->{suggested_savepath};
-      $add_param{savepath} = $used_path;
-    }
+  # Repairs retain qBt's location. A payload search is only a suggestion
+  # for new work and does not authorize creating or moving anything.
+  if (!$current) {
+    my $search = $self->_search_payload_root(torrent=>$target->{torrent},
+      search_tool=>$arg{search_tool} // $self->{search_tool} // 'mdfind');
+    $target->{torrent}{suggested_savepath} = $search->{suggested_savepath};
   }
+  return $arg{queue}->enqueue_add($target->{torrent},$live,$current ? 'repair' : 'new');
+}
 
-  my $add_context = $self->with_qbt_log_context(
-    caller => 'ADD',
-    code   => sub {
-      my $request =
-          $self->{api}->torrents_add_file( $torrent->{path}, %add_param, );
-      my $result = $self->{api}->execute_request( $request );
-      return {
-              ok      => $result->{ok} ? 1 : 0,
-              action  => 'qbt_add_file',
-              request => $request,
-              result  => $result,};
-    }, );
-
-  my $interpret = $self->_interpret_add_context( $add_context );
-
+# Individual ADD reconciliation. A private merge warning may accompany actual
+# recovery. Always request fresh evidence for this exact hash, even after
+# an apparent failure. Never use a cached row as proof of success.
+sub reconcile_add ($self,%arg) {
+  my $hash = lc($arg{hash} // die 'hash required');
+  die 'Invalid infohash' unless $hash =~ /\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z/;
+  my $interpret = $self->_interpret_add_context($arg{context} // {});
   my $refresh = $self->refresh_API_torrents_metadata(
-    db          => $db,
-    dbh         => $dbh,
-    info_params => {hashes => $hash},
-  );
-
-  if ( $interpret->{ok} ) {
-    $db->update_qbt_last( $dbh, hash => $hash, caller => 'ADD' );
-  } else {
-    $db->update_qbt_last(
-                          $dbh,
-                          hash   => $hash,
-                          caller => 'ADD',
-                          error  => $interpret->{error} // 'qBT add failed', );
-  }
-
-  return {
-          ok            => $interpret->{ok} ? 1 : 0,
-          action        => 'qbt_add',
-          status        => $interpret->{status},
-          hash          => $hash,
-          input         => $input,
-          input_type    => $target->{input_type},
-          torrent_path  => $torrent->{path},
-          qbt_loaded    => $qbt_row ? 1 : 0,
-          qbt_broken    => $loaded_broken,
-          search        => $search_result,
-          used_savepath => $used_path,
-          add_context   => $add_context,
-          add_result    => $interpret,
-          refresh       => $refresh,};
+    db=>$arg{db},dbh=>$arg{dbh},info_params=>{hashes=>$hash});
+  my $row = $refresh->{info_stored}
+    ? $arg{db}->qbt_info_by_hash($arg{dbh},$hash) : undef;
+  my $confirmed = $row && ($row->{total_size} // '') =~ /\A[0-9]+\z/ ? 1 : 0;
+  $arg{db}->update_qbt_last($arg{dbh},hash=>$hash,caller=>'ADD',
+    error=>!$confirmed ? 'metadata unconfirmed' : !$refresh->{ok} ? 'partial refresh' : undef);
+  return {ok=>$confirmed && $refresh->{ok} ? 1 : 0, confirmed=>$confirmed,
+          hash=>$hash,add_result=>$interpret,refresh=>$refresh};
 }
 
 sub _resolve_add_target ( $self, %arg ) {
@@ -606,7 +571,7 @@ sub _resolve_add_target ( $self, %arg ) {
   my $input = $arg{input} // '';
 
   if ( $input =~ /\A[0-9a-fA-F]{40}\z/ ) {
-    my $hash = $input;
+    my $hash = lc $input;
     my $row  = $db->best_local_torrent_file_for_hash( $dbh, $hash );
 
     return {
@@ -847,6 +812,11 @@ sub _interpret_add_context ( $self, $context ) {
   for my $entry ( @{$context->{log_entries} // []} ) {
     my $message = $entry->{message} // '';
 
+    # In observed private-torrent recovery, qBt can report a duplicate
+    # or reject a tracker merge while still using the supplied metadata.
+    # Treat the duplicate log message as a pass for ADD, even with "Fails.".
+    # This log window can include unrelated torrents. Only refreshed state
+    # for the requested hash can establish that metadata was recovered.
     if ( $message =~ /duplicate torrent/i ) {
       return {
               ok     => 1,
@@ -955,7 +925,7 @@ sub _decode_log_entries ( $self, $result ) {
 
   return [] if !length $body;
 
-  my $rows = eval { decode_json( $body ) };
+  my $rows = eval { JSON::PP->new->utf8(!utf8::is_utf8($body))->decode($body) };
 
   if ( $@ || ref( $rows ) ne 'ARRAY' ) {
     return [];
@@ -986,7 +956,7 @@ sub _decode_info_rows ( $self, $result ) {
 
   return [] if !length $body;
 
-  my $rows = eval { decode_json( $body ) };
+  my $rows = eval { JSON::PP->new->utf8(!utf8::is_utf8($body))->decode($body) };
 
   if ( $@ || ref( $rows ) ne 'ARRAY' ) {
     return [];

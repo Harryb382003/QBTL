@@ -7,6 +7,7 @@ use feature qw( signatures );
 use Exporter qw( import );
 use Fcntl    qw( :flock );
 use File::Spec;
+use Encode qw(encode_utf8);
 use Cwd qw( abs_path );
 
 # 1000–1099  local torrent parsing
@@ -53,12 +54,24 @@ my %SEEN_THIS_RUN;
 
 my $ERRORS_SOURCE_FILE = abs_path( __FILE__ ) // __FILE__;
 
+# Operational exceptions belong in the persistent log only. They are
+# not unclassified parser errors and must not generate source-file TODOs.
+sub log_volume_error (%arg) {
+  my $dir = "$arg{root}/logs";
+  mkdir($dir,0700) || -d $dir or die "Cannot create $dir: $!\n" unless -d $dir;
+  for my $key (qw(message path)) {
+    $arg{$key} =~ s/\R+/ /g;
+    $arg{$key} = encode_utf8($arg{$key}) if utf8::is_utf8($arg{$key});
+  }
+  _append_error_log(%arg,file=>"$dir/errors.log");
+}
+
 sub _append_error_log ( %arg ) {
   my $message = $arg{message};
 
   return if !defined $message || $message eq '';
 
-  my $file = _error_log_file();
+  my $file = $arg{file} // _error_log_file();
   return if !defined $file || $file eq '';
 
   open my $fh, '>>', $file or do {
@@ -74,12 +87,10 @@ sub _append_error_log ( %arg ) {
 
   my $path = $arg{path} // '<no path>';
 
-  print {$fh} "\n" . localtime() . "\n";
-  print {$fh} $message;
-  print {$fh} "\n" if $message !~ /\R\z/;
-  print {$fh} "path: $path\n";
-
-  close $fh;
+  my $entry = "\n" . localtime() . "\n" . $message;
+  $entry .= "\n" unless $message =~ /\R\z/;
+  print {$fh} $entry, "path: $path\n" or warn "could not write error log $file: $!\n";
+  close $fh or warn "could not close error log $file: $!\n";
 
   return;
 }
