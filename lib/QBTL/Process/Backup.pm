@@ -3,13 +3,16 @@ package QBTL::Process::Backup;
 use v5.40;
 use common::sense;
 use feature qw( signatures );
+use Cwd qw( abs_path );
+use Digest::MD5;
+use QBTL::DB::Queue;
 use File::Compare qw( compare );
 use QBTL::InfoHash qw( valid_hash );
 use QBTL::Process::Errors qw( report_error );
 use QBTL::Process::Plan ();
 
 # This report deliberately has no queue or database handle. qBittorrent owns
-# every entry here, including misplaced files and unpaired client state.
+# every entry here. Only the explicit single-file command below can move one.
 sub inspect ($dir, $parser, $files) {
   my $report = { pairs=>0, torrents=>0, fastresume=>0, ignored=>0,
     torrent_only=>[], fastresume_only=>[], unusual=>[], invalid_resume=>[], unknown=>[] };
@@ -106,6 +109,58 @@ sub _evaluate ($path,$name,$parser,$files) {
     $result->{status} = 'review metadata variants';
   }
   return $result;
+}
+
+# Never relax the batch engine's blanket BT_backup exclusion. Require a
+# named external keeper AND a separate canonical pair in the client directory.
+sub relocate ($root,$name,$copy,$dry) {
+  my $dir = "$ENV{HOME}/Library/Application Support/qBittorrent/BT_backup";
+  my $bin = "$root/queued_for_deletion";
+  if ($name !~ m{\A[^/[:cntrl:]]+[.]torrent\z}i ||
+      $name =~ /\A[0-9a-f]{40,}[.]torrent\z/i || -l $dir || -l $bin || !-d $bin) {
+    die "Protected backup name or unavailable directory\n";
+  }
+  my $src = "$dir/$name";
+  my $target = "$bin/$name";
+  if (-e $target || -l $target) { die "Queue destination already exists\n"; }
+  my $keeper = abs_path($copy);
+  if (!$keeper || -l $copy || $keeper !~ /[.]torrent\z/i ||
+      $keeper =~ m{/(?:BT_backup|queued_for_deletion|queued_for_restoration|problem_torrents)/}i) {
+    die "Expected an independent keeper outside protected directories\n";
+  }
+  my $fp = QBTL::Process::Plan::fingerprint($src);
+  my $kp = QBTL::Process::Plan::fingerprint($keeper);
+  if (!$fp || !$kp || (stat $src)[0] != (stat $bin)[0] ||
+      ((stat $src)[0] == (stat $keeper)[0] && (stat $src)[1] == (stat $keeper)[1])) {
+    die "Need independent regular files and a same-volume queue\n";
+  }
+  my $parser = QBTL::Local::Parser->new;
+  my $parsed = $parser->parse_file($src);
+  my $hash = $parsed->{hash};
+  if (!$parsed->{ok} || !valid_hash($hash,'backup relocation',path=>$src)) {
+    die "Invalid backup torrent\n";
+  }
+  my $canonical = "$dir/$hash.torrent";
+  my $resume = "$dir/$hash.fastresume";
+  if (-l $canonical || !-f $canonical || -l $resume || !-f $resume ||
+      (stat $canonical)[1] == (stat $src)[1] ||
+      ($parser->parse_file($canonical)->{hash} // '') ne $hash) {
+    die "Missing or inconsistent canonical backup pair\n";
+  }
+  open my $fh,'<:raw',$src or die "Cannot read $src: $!";
+  my $md5 = Digest::MD5->new->addfile($fh)->hexdigest;
+  close $fh or die "Cannot close $src: $!";
+  if (compare($src,$keeper) != 0 ||
+      (QBTL::Process::Plan::fingerprint($src) // '') ne $fp ||
+      (QBTL::Process::Plan::fingerprint($keeper) // '') ne $kp) {
+    die "Keeper differs or file changed during verification\n";
+  }
+  if (!$dry) {
+    QBTL::DB::Queue->new($root)->move_into('queued_for_deletion',$src,$target,
+      hash=>$hash,keeper_path=>$keeper,reason=>'verified BT_backup duplicate',
+      duplicate=>{md5=>$md5,fingerprint=>$fp,keeper_path=>$keeper,keeper_fingerprint=>$kp});
+  }
+  return $target;
 }
 
 1;

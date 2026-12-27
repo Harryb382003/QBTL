@@ -63,4 +63,28 @@ write_file("$dir/bad.torrent",'bad');
 my $report = $local->_backup_report({files=>[]});
 is [sort map { $_->{status} } @{$report->{unusual}}],
   ['investigate','unreadable or invalid torrent'],'no keeper and malformed file stay protected';
+my $real = "$tmp/Library/Application Support/qBittorrent/BT_backup";
+make_path($real);
+my $name = 'manual.torrent';
+my $keep = "$src/copy.torrent";
+write_file("$real/$name",torrent('same'));
+my $id = $local->parser->parse_file($keep)->{hash};
+write_file("$real/$id.torrent",torrent('different'));
+sub move_one ($file,$other,$dry=0) {
+  return QBTL::Process::Backup::relocate($root,$file,$other,$dry);
+}
+ok dies { move_one($name,$keep) },'pair required';
+write_file("$real/$id.fastresume",'opaque');
+ok dies { move_one("$id.torrent",$keep) },'canonical protected';
+ok dies { move_one("../$name",$keep) },'traversal rejected';
+ok dies { move_one($name,"$src/variant.torrent") },'variant rejected';
+ok dies { move_one($name,"$dir/manual.torrent") },'protected keeper rejected';
+is move_one($name,$keep,1),"$del/$name",'preview destination';
+ok -f "$real/$name" && !-e "$del/$name",'preview leaves source alone';
+is move_one($name,$keep),"$del/$name",'explicit move';
+ok -f "$del/$name" && !-e "$real/$name" && -f $keep && -f "$real/$id.torrent" && -f "$real/$id.fastresume",'only requested entry moved';
+my $q = QBTL::DB::Queue->new($root);
+is $q->dbh->selectrow_array('SELECT original_path FROM queued_for_deletion WHERE queued_filename=?',undef,$name),"$real/$name",'audit trail';
+write_file("$real/$name",torrent('same'));
+ok dies { move_one($name,$keep) },'collision blocked';
 done_testing;

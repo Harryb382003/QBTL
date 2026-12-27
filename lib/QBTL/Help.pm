@@ -65,6 +65,8 @@ sub topics ( $class ) {
                     [ help    => 'Show this help' ],
                     [ summary => 'Show local torrent file scan summary' ],
                     [ scan    => 'Full local .torrent/.fastresume scan' ],
+                    [ 'backup-duplicate NAME.torrent KEEPER.torrent --dry-run|--move'
+                      => 'Verify one unusual BT_backup file against an external copy and optionally queue it for deletion' ],
                     [ refresh => 'Refresh identities and plan changed files' ],
            ],
            examples => [

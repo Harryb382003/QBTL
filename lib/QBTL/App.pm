@@ -549,6 +549,16 @@ sub run_cli ( $self, @argv ) {
   QBTL::Process::Errors::begin_error_run();
   my $cmd = shift @argv // 'help';
 
+  if ($cmd eq 'local' && @argv && $argv[0] eq 'backup-duplicate') {
+    if (@argv != 4 || $argv[3] !~ /\A--(?:dry-run|move)\z/) {
+      die "Usage: qbtl local backup-duplicate NAME.torrent KEEPER.torrent --dry-run|--move\n";
+    }
+    my $dry = $argv[3] eq '--dry-run';
+    my $target = QBTL::Process::Backup::relocate(
+      $self->{config}->installation_root, $argv[1], $argv[2], $dry);
+    say ($dry ? "Verified, would move to $target" : "Moved to $target");
+    return 0;
+  }
   if ($cmd eq 'queue' && @argv>=2 && $argv[0] eq 'duplicates' && $argv[1] eq 'direct') {
     require QBTL::DB::Direct;
     if (@argv==3 && $argv[2] eq 'review') {
