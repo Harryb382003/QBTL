@@ -8,6 +8,7 @@ use Time::HiRes    qw( time );
 use File::Basename qw( basename );
 use File::Spec;
 use QBTL::Process::Plan;
+use QBTL::Process::Backup ();
 use QBTL::DB::Execution;
 use DBI;
 
@@ -76,6 +77,12 @@ sub scan ( $self, %arg ) {
   return $self->_scan_common( %arg, refresh_only => 0, );
 }
 
+sub _backup_report ($self,$plan) {
+  my $dir = $self->{backup_dir} // ($ENV{HOME} // '') . '/Library/Application Support/qBittorrent/BT_backup';
+  if (!-e $dir && $!{ENOENT}) { return undef; }
+  return QBTL::Process::Backup::inspect($dir,$self->parser,$plan->{files} // []);
+}
+
 sub _scan_common ( $self, %arg ) {
   begin_error_run();
   my $root = $self->{install_root} // File::Basename::dirname( $self->{db_path} );
@@ -137,6 +144,7 @@ sub _scan_common ( $self, %arg ) {
     $plan->classify($self->parser, sub {});
     $plan->finish($self->parser, $qbt, $self->{live_inventory});
     QBTL::DB::Execution->preview($plan);
+    $plan->{backup} = $self->_backup_report($plan);
     return {ok => !@{$plan->{errors}}, plan => $plan, dry_run => 1,
             problems => $plan->{errors}, elapsed => _elapsed($started)};
   }
@@ -224,40 +232,7 @@ sub _scan_common ( $self, %arg ) {
                                  threshold  => $threshold,
                                  candidates => [],};
 
-      my $bt_backup_dir =
-          ( $ENV{HOME} // '' )
-          . '/Library/Application Support/qBittorrent/BT_backup';
-
-      my $bt_backup_exists = -d $bt_backup_dir ? 1 : 0;
-
-      my $bt_backup_fs_torrents   = 0;
-      my $bt_backup_fs_fastresume = 0;
-
-      if ( $bt_backup_exists ) {
-        if ( opendir my $bt_dh, $bt_backup_dir ) {
-          while ( defined( my $entry = readdir $bt_dh ) ) {
-            next if $entry eq '.' || $entry eq '..';
-
-            if ( $entry =~ /[.]torrent\z/ ) {
-              $bt_backup_fs_torrents++;
-              next;
-            }
-
-            if ( $entry =~ /[.]fastresume\z/ ) {
-              $bt_backup_fs_fastresume++;
-              next;
-            }
-          }
-
-          closedir $bt_dh;
-        }
-      }
-
- #       warn "torrent seen: " . ( $scan->{types}{torrent}{count} // 0 ) . "\n";
- #       warn "excluded: $skipped_excluded\n";
- #       warn "fastresume seen: "
- #           . ( $scan->{types}{fastresume}{count} // 0 ) . "\n";
- #       warn "fastresume excluded: $fastresume_skipped_excluded\n";
+      my $backup = $plan->{backup} = $self->_backup_report($plan);
 
       my $torrent_metadata_total =
           $db->C_LOC_torrent_metadata_count( $dbh );
@@ -301,18 +276,15 @@ sub _scan_common ( $self, %arg ) {
        #         fastresume_total => $db->C_local_fastresume_file_count( $dbh ),
         fastresume_total => $db->C_LOC_fastresume_file_count($dbh),
 
-        bt_backup_exists       => $bt_backup_exists,
-        bt_backup_count_source => 'filesystem',
-        bt_backup_db_valid     => undef,
-
-        bt_backup_torrents   => $bt_backup_fs_torrents,
-        bt_backup_fastresume => $bt_backup_fs_fastresume,
-        bt_backup_mismatch => $bt_backup_fs_fastresume - $bt_backup_fs_torrents,
+        bt_backup_exists => defined $backup ? 1 : 0,
+        bt_backup => $backup,
+        bt_backup_torrents => $backup ? $backup->{torrents} : undef,
+        bt_backup_fastresume => $backup ? $backup->{fastresume} : undef,
 
         bt_backup_db_torrents   => undef,
         bt_backup_db_fastresume => undef,
-        bt_backup_fs_torrents   => $bt_backup_fs_torrents,
-        bt_backup_fs_fastresume => $bt_backup_fs_fastresume,
+        bt_backup_fs_torrents   => $backup ? $backup->{torrents} : undef,
+        bt_backup_fs_fastresume => $backup ? $backup->{fastresume} : undef,
 
         elapsed             => _elapsed( $started ),
         problems            => \@problem,

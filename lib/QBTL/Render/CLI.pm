@@ -386,8 +386,44 @@ sub batches ($self, $rows) {
   return 0;
 }
 
+sub backup_report ($self,$report) {
+  if (!$report) { return; }
+  my $out = $self->{out};
+  say {$out} 'BT_backup housekeeping (report only, relocation disabled)';
+  if ($report->{error}) {
+    say {$out} "  Inspection incomplete: $report->{error}";
+    return;
+  }
+  say {$out} "  Paired stems: $report->{pairs}   torrents: $report->{torrents}   fastresume: $report->{fastresume}";
+  for my $group (['torrent_only','Torrent without fastresume','.torrent'],
+                 ['fastresume_only','Fastresume without torrent','.fastresume'],
+                 ['invalid_resume','Noncanonical fastresume',''],
+                 ['unknown','Unknown entry','']) {
+    my ($key,$label,$suffix) = @$group;
+    say {$out} "  $label: " . scalar @{$report->{$key}};
+    for my $name (sort @{$report->{$key}}) {
+      say {$out} '    ' . _safe_entry($name) . $suffix;
+    }
+  }
+  say {$out} "  Known ancillary files ignored: $report->{ignored}";
+  say {$out} '  Noncanonical torrents: ' . scalar @{$report->{unusual}};
+  for my $item (@{$report->{unusual}}) {
+    say {$out} '    ' . _safe_entry($item->{name}) . " ($item->{status})";
+    if ($item->{hash}) {
+      say {$out} "      $item->{hash}";
+      say {$out} '      Byte matches in scan: ' . scalar(@{$item->{matches}}) . "   Other copies with different bytes: $item->{variants}";
+    }
+  }
+}
+
+sub _safe_entry ($name) {
+  $name =~ s/[[:cntrl:]]/?/g;
+  return $name;
+}
+
 sub plan ($self, $plan, $reserve, $dry, $verbose) {
   my $out = $self->{out};
+  if ($dry) { $self->backup_report($plan->{backup}); }
   my $summary = QBTL::Process::Preflight->summarize($plan->{items}, $reserve);
   my $label = $dry ? ($plan->{label} // 'Dry run') : $plan->{label} // ($plan->{plan_id}
     ? "Plan $plan->{plan_id} (".scalar(@{$plan->{batch_ids}})." new batches, ".($plan->{reused}//0)." reused tasks)"
@@ -517,17 +553,7 @@ $result->{backend} // 'unknown' );
   say {$out} '  fastres decode problems:    '
     . ( $result->{fastresume_parse_problems} // 0 );
 
-  if ( $result->{bt_backup_exists} ) {
-    say {$out} '';
-    say {$out} '  qBT BT_backup torrents:      '
-      . ( $result->{bt_backup_torrents} // 0 );
-    say {$out} '  qBT BT_backup fastresume:    '
-      . ( $result->{bt_backup_fastresume} // 0 );
-    say {$out} '  qBT hash as filename:        '
-      . ( $result->{bt_backup_mismatch} // 0 );
-    say {$out} '  qBT BT_backup count source:  '
-      . ( $result->{bt_backup_count_source} // 'unknown' );
-  }
+  $self->backup_report($result->{bt_backup});
 
     say {$out} '';
 #   say {$out} '  elapsed:  ' . ( $result->{elapsed} // '' ) . 's';
