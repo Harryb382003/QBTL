@@ -76,6 +76,9 @@ sub scan ( $self, %arg ) {
 }
 
 sub _scan_common ( $self, %arg ) {
+  begin_error_run();
+  my $root = $self->{install_root} // File::Basename::dirname( $self->{db_path} );
+  local $ENV{QBTL_LOG_DIR} = $ENV{QBTL_LOG_DIR} || "$root/logs";
   my $started      = time;
   my $threshold    = $arg{threshold} // 20;
   my $refresh_only = $arg{refresh_only} ? 1 : 0;
@@ -101,9 +104,13 @@ sub _scan_common ( $self, %arg ) {
 
   my $plan = QBTL::Process::Plan->new(
     root => $self->{install_root} // File::Basename::dirname($self->{db_path}),
+    on_parse_exception => sub ( $path, $exception ) {
+      has_error( path => $path, message => $exception, source => __FILE__, line => __LINE__ );
+    },
     pool => $self->{pool}, options => $arg{options} // $self->{options},
   );
   if ($arg{dry_run} || $arg{cached}) {
+    delete $plan->{on_parse_exception};
     my $dbh = -f $self->{db_path} ? DBI->connect(
       "dbi:SQLite:dbname=$self->{db_path}", '', '',
       {sqlite_open_flags=>1, sqlite_unicode=>1, RaiseError=>1, PrintError=>0}) : undef;
@@ -169,6 +176,7 @@ sub _scan_common ( $self, %arg ) {
           }
           die "Could not save torrent metadata\n" unless $result->{parse_problem} || $result->{parsed};
         });
+        delete $plan->{on_parse_exception};
         my $link = $dbh->prepare('UPDATE LOC_torrents SET hash=? WHERE path=?');
         for my $row (@{$plan->{files}}) {
           next unless $row->{hash};
@@ -269,6 +277,7 @@ sub _scan_common ( $self, %arg ) {
         stored           => $stored,
         parsed           => $parsed,
         parse_problems       => $parse_problem,
+        error_summary => error_run_summary(),
         parse_problem_summary => _parse_problem_summary( \@parse_problem_detail ),
         skipped_known    => $skipped_known,
         skipped_excluded => $skipped_excluded,
@@ -339,7 +348,8 @@ sub _store_fastresume_path ( $self, %arg ) {
   }
 
   if ( !$store->{ok} ) {
-    __LINE__ . ": LOC_torrents_fastresume $path";
+    has_error( message => 'Fastresume store failed', source => __FILE__, line => __LINE__, path => $path );
+    push @$problem, "Fastresume store failed for $path";
     return {
             stored        => 0,
             parsed        => 0,
@@ -355,6 +365,9 @@ sub _store_fastresume_path ( $self, %arg ) {
 
   my $parse = $self->parser->parse_file( $path );
 
+  if ( !$parse->{ok} ) {
+    _report_parse_error( $parse, $path );
+  }
   my $parse_store = eval {
     $db->update_local_fastresume_parse(
                                         $dbh,
@@ -379,7 +392,8 @@ sub _store_fastresume_path ( $self, %arg ) {
   }
 
   if ( !$parse_store->{ok} ) {
-    push @$problem, ": fastresume parse store failed for $path";
+    has_error( message => 'Fastresume parse store failed', source => __FILE__, line => __LINE__, path => $path );
+    push @$problem, "fastresume parse store failed for $path";
     return {stored => 1, parsed => 0, parse_problem => 0,};
   }
 
@@ -412,9 +426,22 @@ sub _planning_cache ($dbh) {
   return ($cache,$qbt);
 }
 
+sub _report_parse_error ( $parse, $path ) {
+  return has_error(
+    message => $parse->{problem} // 'unknown parse failure',
+    path    => $path,
+    source  => $parse->{problem_source} // 'QBTL::Local::Parser',
+    line    => $parse->{problem_line},
+  );
+}
+
 sub _store_torrent_contents ( $self, %arg ) {
   my ($db,$dbh,$path,$problem,$parse) = @arg{qw(db dbh path problems parse)};
 
+  my $error;
+  if ( !$parse->{ok} ) {
+    $error = _report_parse_error( $parse, $path );
+  }
   my $parse_result = eval {
     $db->S_LOC_torrent_parse_update(
                             $dbh,
@@ -442,7 +469,7 @@ sub _store_torrent_contents ( $self, %arg ) {
   my $parse_store_error = $@;
 
   if ( $parse_store_error ) {
-    warn "PARSE STORE EXCEPTION for $path:\n$parse_store_error\n";
+    has_error( message => $parse_store_error, source => __FILE__, line => __LINE__, path => $path );
 
     push @$problem, "parse store failed for $path: $parse_store_error";
 
@@ -452,9 +479,7 @@ sub _store_torrent_contents ( $self, %arg ) {
   }
 
   if ( !$parse_result->{ok} ) {
-    require Data::Dumper;
-
-    warn "BAD PARSE STORE RESULT:\n" . Data::Dumper::Dumper( $parse_result );
+    has_error( message => 'Bad parse store result', source => __FILE__, line => __LINE__, path => $path );
 
     push @$problem, "parse store failed for $path";
 
@@ -479,6 +504,7 @@ sub _store_torrent_contents ( $self, %arg ) {
     ? undef
     : {
        path    => $path,
+       error_code => $error->{code},
        problem => $parse->{problem} // 'unknown parse failure',
     },};
 }
@@ -546,7 +572,9 @@ sub _store_observed_keys ( $self, %arg ) {
                             values => \@observed, );
     1;
   } or do {
-    push @$problem, "$label key store failed for $path: $@";
+    my $failure = $@;
+    has_error( message => $failure, source => __FILE__, line => __LINE__, path => $path );
+    push @$problem, "$label key store failed for $path: $failure";
   };
 
   return;

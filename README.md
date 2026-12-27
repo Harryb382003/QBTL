@@ -250,3 +250,18 @@ QBTL logs synchronization failures in installation_root/logs/errors.log.
 A failed synchronization rolls back its registry and outage updates and
 stops that pass. Already committed tasks keep their results. If logging
 fails, QBTL warns on STDERR. A normal outage is not an error.
+
+### Error reporting
+
+Local scans and refreshes append one JSON record per reported parser or
+storage error to logs/errors.log. The qbtl command also records exceptions
+that escape command execution. Read-only previews skip this reporting.
+Existing free-text entries and operational volume diagnostics can coexist
+with the new qbtl.error.v1 records. Keep these logs private, as paths and
+exception messages can include sensitive information.
+
+Known parser failures carry a numeric code. Unclassified errors include a
+signature, detail, source and line when available. The first occurrence
+produces a warning and the local scan summary counts repeats. Error
+reporting never edits application source. An error code alone does not
+authorize moving or deleting a file.

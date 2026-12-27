@@ -1,0 +1,32 @@
+#!/usr/bin/env perl
+use v5.40;
+use common::sense;
+use FindBin qw( $RealBin );
+use lib "$RealBin/../lib";
+use QBTL::DEV::Errors;
+use JSON::PP ();
+
+my $usage = "Usage: qbtl-errors scan [errors.log] | list | show NUMBER\n";
+my $dir = "$RealBin/../generated";
+my $cmd = shift // die $usage;
+if ( $cmd eq 'scan' && @ARGV <= 1 ) {
+  my $logs = $ENV{QBTL_LOG_DIR} || "$ENV{HOME}/QBTL/logs";
+  my $rows = QBTL::DEV::Errors->scan( $ARGV[0] // "$logs/errors.log", $dir );
+  say scalar( @$rows ) . " unique TODOs in DEV/generated/unhandled_errors.json";
+  exit 0;
+}
+my $json = JSON::PP->new->ascii->canonical;
+if ( $cmd eq 'list' && !@ARGV ) {
+  my $n = 0;
+  for my $row ( @{ QBTL::DEV::Errors->load( $dir ) } ) {
+    printf "%4d  %6d  %s\n", ++$n, $row->{count}, $json->allow_nonref->encode( $row->{signature} );
+  }
+  exit 0;
+}
+if ( $cmd eq 'show' && @ARGV == 1 && $ARGV[0] =~ /\A[1-9]\d*\z/ ) {
+  my $rows = QBTL::DEV::Errors->load( $dir );
+  my $row = $rows->[$ARGV[0]-1] // die "Unknown report row\n";
+  print $json->pretty->encode( $row );
+  exit 0;
+}
+die $usage;

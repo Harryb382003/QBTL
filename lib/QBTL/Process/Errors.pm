@@ -6,9 +6,9 @@ use feature qw( signatures );
 
 use Exporter qw( import );
 use Fcntl    qw( :flock );
-use File::Spec;
+use File::Basename qw(dirname);
+use JSON::PP ();
 use Encode qw(encode_utf8);
-use Cwd qw( abs_path );
 
 # 1000–1099  local torrent parsing
 # 1100–1199  local fastresume parsing
@@ -42,26 +42,33 @@ my @ERRORS = (
                 handler => \&_handler_problem_torrent,
                }, );
 
-my @UNHANDLED_ERRORS = (
-
-  # New generated entries are inserted immediately before the marker below.
-  # When promoting an entry into @ERRORS, remove the complete generated
-  # comment/hash block but leave this marker unchanged.
-  # QBTL-UNHANDLED-ERRORS
-);
-
 my %SEEN_THIS_RUN;
+my $reported_failure;
 
-my $ERRORS_SOURCE_FILE = abs_path( __FILE__ ) // __FILE__;
+# A queue exception can be rethrown after the detailed operational entry.
+# Keep the outer CLI boundary from reclassifying that failure as unknown.
+sub report_fatal ( $failure ) {
+  if ( defined $reported_failure && _one_line( $failure ) eq $reported_failure ) {
+    return;
+  }
+  if ( $failure =~ /\A(?:Usage:|Unknown (?:command|option|plan|batch|ADD task|holding batch)\b|Expected (?:direct review|duplicate task)|Unexpected (?:arguments|preview arguments))/ ) {
+    return;
+  }
+  return has_error( message => "$failure", source => 'qbtl', quiet => 1 );
+}
 
-# Operational exceptions belong in the persistent log only. They are
-# not unclassified parser errors and must not generate source-file TODOs.
+# Operational errors are already understood. Keep their human-readable log.
 sub log_volume_error (%arg) {
+  $reported_failure = _one_line( $arg{exception} );
   my $dir = "$arg{root}/logs";
-  mkdir($dir,0700) || -d $dir or die "Cannot create $dir: $!\n" unless -d $dir;
+  if ( !-d $dir && !mkdir( $dir, 0700 ) && !-d $dir ) {
+    die "Cannot create $dir: $!\n";
+  }
   for my $key (qw(message path)) {
     $arg{$key} =~ s/\R+/ /g;
-    $arg{$key} = encode_utf8($arg{$key}) if utf8::is_utf8($arg{$key});
+    if ( utf8::is_utf8( $arg{$key} ) ) {
+      $arg{$key} = encode_utf8( $arg{$key} );
+    }
   }
   _append_error_log(%arg,file=>"$dir/errors.log");
 }
@@ -74,10 +81,16 @@ sub _append_error_log ( %arg ) {
   my $file = $arg{file} // _error_log_file();
   return if !defined $file || $file eq '';
 
-  open my $fh, '>>', $file or do {
+  my $dir = dirname( $file );
+  if ( !-d $dir && !mkdir( $dir, 0700 ) && !-d $dir ) {
+    warn "could not create log directory $dir: $!\n";
+    return;
+  }
+  my $fh;
+  if ( !sysopen( $fh, $file, Fcntl::O_WRONLY() | Fcntl::O_APPEND() | Fcntl::O_CREAT(), 0600 ) ) {
     warn "could not append error log $file: $!\n";
     return;
-  };
+  }
 
   flock( $fh, LOCK_EX ) or do {
     warn "could not lock error log $file: $!\n";
@@ -85,11 +98,14 @@ sub _append_error_log ( %arg ) {
     return;
   };
 
-  my $path = $arg{path} // '<no path>';
-
-  my $entry = "\n" . localtime() . "\n" . $message;
-  $entry .= "\n" unless $message =~ /\R\z/;
-  print {$fh} $entry, "path: $path\n" or warn "could not write error log $file: $!\n";
+  my $entry;
+  if ( $arg{event} ) {
+    $entry = JSON::PP->new->utf8->canonical->encode( $arg{event} ) . "\n";
+  } else {
+    my $path = $arg{path} // '<no path>';
+    $entry = "\n" . localtime() . "\n$message\npath: $path\n";
+  }
+  print {$fh} $entry or warn "could not write error log $file: $!\n";
   close $fh or warn "could not close error log $file: $!\n";
 
   return;
@@ -97,6 +113,7 @@ sub _append_error_log ( %arg ) {
 
 sub begin_error_run () {
   %SEEN_THIS_RUN = ();
+  $reported_failure = undef;
 
   return;
 }
@@ -105,82 +122,6 @@ sub _classify ( $message ) {
   for my $error ( @ERRORS ) {
     return $error if $message =~ $error->{match};
   }
-
-  return;
-}
-
-sub _ensure_unhandled_entry ( %arg ) {
-  my $file      = $arg{_file} // $ERRORS_SOURCE_FILE;
-  my $signature = _one_line( $arg{signature} );
-
-  return if $signature eq '';
-
-  open my $fh, '+<', $file or do {
-    warn "could not update $file with unhandled error TODO: $!\n";
-    return;
-  };
-
-  flock( $fh, LOCK_EX ) or do {
-    warn "could not lock $file for unhandled error TODO: $!\n";
-    close $fh;
-    return;
-  };
-
-  local $/;
-  my $source = <$fh> // '';
-
-  my $quoted_signature = _perl_single_quote( $signature );
-
-  if ( index( $source, "signature => $quoted_signature" ) >= 0 ) {
-    close $fh;
-    return;
-  }
-
-  my $marker_re = qr/^[ \t]*\# QBTL-UNHANDLED-ERRORS[ \t]*$/m;
-
-  if ( $source !~ $marker_re ) {
-    warn "could not find unhandled error marker in $file\n";
-    close $fh;
-    return;
-  }
-
-  my $offset = $-[0];
-
-  my $line =
-      defined $arg{line} && $arg{line} =~ /\A\d+\z/
-      ? $arg{line}
-      : 0;
-
-  my $entry = join '',
-      "  # $signature\n",
-      "  {\n",
-      '    signature => ', _perl_single_quote( $signature ), ",\n",
-      '    message   => ',
-      _perl_single_quote( _one_line( $arg{message} ) ), ",\n",
-      '    source    => ',
-      _perl_single_quote( _one_line( $arg{source} ) ), ",\n",
-      "    line      => $line,\n",
-      '    path      => ',
-      _perl_single_quote( _one_line( $arg{path} ) ), ",\n",
-      "  },\n\n";
-
-  substr( $source, $offset, 0, $entry );
-
-  seek( $fh, 0, 0 ) or do {
-    warn "could not seek $file for unhandled error TODO: $!\n";
-    close $fh;
-    return;
-  };
-
-  truncate( $fh, 0 ) or do {
-    warn "could not truncate $file for unhandled error TODO: $!\n";
-    close $fh;
-    return;
-  };
-
-  print {$fh} $source
-      or warn "could not write unhandled error TODO to $file: $!\n";
-  close $fh;
 
   return;
 }
@@ -235,19 +176,26 @@ sub _handler_problem_torrent ( %arg ) {
 }
 
 sub has_error ( %arg ) {
-  _append_error_log( %arg );
-
   my $message = _one_line( $arg{message} );
-  my ( $source, $line ) =
-      _exception_origin( $message, $arg{source}, $arg{line}, );
+  if ( $message eq '' ) {
+    return { has_error => 0, known => 0, handled => 0 };
+  }
 
-  return {
-          has_error => 0,
-          known     => 0,
-          handled   => 0,
-  } if $message eq '';
-
+  my ( $source, $line ) = _exception_origin( $message, $arg{source}, $arg{line} );
   my $known = _classify( $message );
+  my ( $signature, $detail ) = _unhandled_identity( $message, $arg{path}, $source, $line );
+
+  # Record each occurrence, even when subsequent console warnings are suppressed.
+  # A logging failure must never replace the exception being reported.
+  my $event = {
+    format => 'qbtl.error.v1', timestamp => time, message => $message,
+    source => $source, line => $line, path => $arg{path},
+    signature => $signature, detail => $detail,
+    classification => $known ? 'known' : 'unclassified',
+    code => $known ? $known->{code} : undef,
+  };
+  eval { _append_error_log( %arg, message => $message, event => $event ); 1 }
+    or warn "Could not record error: $@";
 
   if ( $known ) {
     my $handled = $known->{handler}->( %arg, message => $message );
@@ -261,36 +209,23 @@ sub has_error ( %arg ) {
             %{$handled // {}},};
   }
 
-  my ( $signature, $unhandled_message ) =
-      _unhandled_identity( $message, $arg{path}, $source, $line, );
   my $seen = $SEEN_THIS_RUN{$signature} //= {
                                              count   => 0,
-                                             message => $unhandled_message,
+                                             message => $detail,
                                              source  => $source,
                                              line    => $line,
                                              path    => $arg{path},};
 
   $seen->{count}++;
 
-  if ( $seen->{count} == 1 ) {
+  if ( $seen->{count} == 1 && !$arg{quiet} ) {
     my $subject =
         defined $arg{path} && $arg{path} ne ''
         ? $arg{path}
         : ( $arg{source} // 'QBTL' );
 
     warn "$subject failed: $message\n";
-
   }
-
-  # Run-level warning suppression and source-file generation are separate.
-  # A concise signature such as "open failed" may be seen more than once,
-  # while the source file still has no matching generated entry.
-  _ensure_unhandled_entry(
-                           signature => $signature,
-                           message   => $unhandled_message,
-                           source    => $source,
-                           line      => $line,
-                           path      => $arg{path}, );
 
   return {
           has_error => 1,
@@ -311,14 +246,6 @@ sub _one_line ( $value ) {
   $value =~ s/\A\s+//;
 
   return $value;
-}
-
-sub _perl_single_quote ( $value ) {
-  $value = '' if !defined $value;
-  $value =~ s/\\/\\\\/g;
-  $value =~ s/'/\\'/g;
-
-  return "'$value'";
 }
 
 sub _signature ( $message ) {

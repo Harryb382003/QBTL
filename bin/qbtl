@@ -7,4 +7,27 @@ use feature qw( signatures );
 use lib 'lib';
 use QBTL::App;
 
-exit QBTL::App->new->run_cli( @ARGV );
+use QBTL::Process::Errors qw( begin_error_run );
+
+# Catch exceptions escaping the application only. Internal eval blocks often
+# implement expected recovery and must never trigger a global die hook.
+begin_error_run();
+my $app;
+my $status = eval {
+  $app = QBTL::App->new;
+  $app->run_cli( @ARGV );
+};
+if ( my $failure = $@ ) {
+  my $child_status = $?;
+  my $errno = 0 + $!;
+  my $root = eval { $app->{config}->installation_root };
+  local $ENV{QBTL_LOG_DIR} = $ENV{QBTL_LOG_DIR} || ( $root ? "$root/logs" : '' );
+  # Explicit usage errors and read-only previews should not generate TODOs.
+  if ( !grep { $_ eq '--dry-run' } @ARGV ) {
+    eval { QBTL::Process::Errors::report_fatal( $failure ) };
+  }
+  $? = $child_status;
+  $! = $errno;
+  die $failure;
+}
+exit $status;

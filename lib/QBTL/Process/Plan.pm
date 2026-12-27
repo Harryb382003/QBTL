@@ -175,7 +175,11 @@ sub classify ($self, $parser, $store) {
     } else {
       $parse = eval { $parser->parse_file($path) };
       if (!$parse) {
-        push @{$self->{errors}}, "Cannot parse $path: $@";
+        my $failure = $@ || 'Parser returned no result';
+        if ( $self->{on_parse_exception} ) {
+          $self->{on_parse_exception}->( $path, $failure );
+        }
+        push @{$self->{errors}}, "Cannot parse $path: $failure";
         next;
       }
       $self->{counts}{parsed}++;

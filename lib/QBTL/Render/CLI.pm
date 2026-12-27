@@ -436,6 +436,9 @@ sub plan ($self, $plan, $reserve, $dry, $verbose) {
 
 sub local_scan ( $self, $result ) {
   my $out = $self->{out};
+  for my $error ( @{ $result->{error_summary} // [] } ) {
+    say {$out} "Repeated error ($error->{count} occurrences) $error->{signature}";
+  }
 
   if ( !$result->{ok} ) {
     if ( defined $result->{target} && length $result->{target} ) {

@@ -14,8 +14,8 @@ use QBTL::Process::Errors ();
 sub snapshot () {
   open my $mount,'-|','/sbin/mount' or return;
   my %vol;
-  while (<$mount>) {
-    next unless m{^(/dev/disk\w+) on (/System/Volumes/Data|/Volumes/.+) \([^()]+\)$};
+  while ( my $entry = <$mount> ) {
+    next unless $entry =~ m{^(/dev/disk\w+) on (/System/Volumes/Data|/Volumes/.+) \([^()]+\)$};
     my ($device,$path)=($1,decode('UTF-8',$2));
     $vol{$path}={device=>$device};
   }
@@ -58,7 +58,7 @@ sub _volume_transaction ($db,$root,$phase,$code) {
       grep { defined $context->{$_} } qw(phase volume uuid category batch task hold_batch hold_task);
     QBTL::Process::Errors::log_volume_error(
       root=>$root,path=>$context->{path} // "$root/audit.db",
-      message=>"VOLUME_OFFLINE $detail: $failure");
+      exception=>$failure, message=>"VOLUME_OFFLINE $detail: $failure");
     1;
   } or warn "Unable to record volume error: $@";
   die $failure;
