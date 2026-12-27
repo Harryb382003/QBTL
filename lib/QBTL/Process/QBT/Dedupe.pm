@@ -2,6 +2,7 @@ package QBTL::Process::QBT::Dedupe;
 
 use v5.40;
 use common::sense;
+use QBTL::InfoHash qw( valid_hash );
 use QBTL::Process::Errors ();
 use feature qw( signatures );
 
@@ -568,11 +569,8 @@ sub _hydrate_copy_keeper ( $self, %arg ) {
 }
 
 sub _same_hash ( $left, $right ) {
-  return 0 if !defined $left || !defined $right;
-  return 0 if $left !~ m{\A[0-9A-Fa-f]{40}\z};
-  return 0 if $right !~ m{\A[0-9A-Fa-f]{40}\z};
-
-  return $left =~ m{\A\Q$right\E\z}i ? 1 : 0;
+  return valid_hash($left,'dedupe comparison') && valid_hash($right,'dedupe comparison')
+    && $left eq $right ? 1 : 0;
 }
 
 sub _bencode_string ( $value ) {
@@ -3004,7 +3002,7 @@ sub _torrent_metadata_base ( $self, $torrent ) {
   }
 
   my $hash = $torrent->{hash} // $torrent->{hash} // '';
-  if ( $hash =~ /\A[0-9A-Fa-f]{40}\z/ ) {
+  if ( valid_hash($hash,'torrent filename') ) {
     $self->{torrent_name_source_counts}{hash_fallback}++;
     return $hash . '.torrent';
   }

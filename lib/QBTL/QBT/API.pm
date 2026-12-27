@@ -2,6 +2,7 @@ package QBTL::QBT::API;
 
 use v5.40;
 use common::sense;
+use QBTL::InfoHash qw( valid_hash );
 use feature qw( signatures );
 
 use URI;
@@ -153,6 +154,22 @@ sub submit_one_file ($self,$bytes,$save) {
 sub execute_request ( $self, $request ) {
   return {ok=>0,status=>'submission_disabled'}
     if ($request->{endpoint} // '') eq 'torrents_add';
+  # Check direct requests too, before any network or retry work.
+  my $params = $request->{params} // {};
+  for my $key (qw(hash hashes)) {
+    if ( !exists $params->{$key} ) { next; }
+    my $value = $params->{$key};
+    if ( $key eq 'hashes' && ($value // '') eq 'all' ) { next; }
+    my @ids = ($value);
+    if ( $key eq 'hashes' && defined $value && length $value ) {
+      @ids = split /[|]/, $value, -1;
+    }
+    for my $id (@ids) {
+      if ( !valid_hash($id,'client transport',client=>1) ) {
+        return {ok=>0,status=>'invalid_infohash',error=>'Invalid infohash'};
+      }
+    }
+  }
   if ( !$self->{ua} ) {
     return {
             ok      => 0,

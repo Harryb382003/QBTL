@@ -2,6 +2,7 @@ package QBTL::DB::Execution;
 
 use v5.40;
 use common::sense;
+use QBTL::InfoHash qw( valid_hash );
 use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 use Cwd ();
@@ -93,6 +94,7 @@ sub execute_add_task ($self,$id,$client,$db,$dbh) {
   my $why=QBTL::DB::Volumes::blocked($self,'add',$row);
   return $blocked->($why) if $why;
   my $hash = $row->{hash};
+  if ( !valid_hash($hash,'execute ADD',root=>$self->{root}) ) { return $blocked->('Invalid infohash'); }
   my $plan;
   if ( defined $row->{add_batch_id} ) {
     ( $plan ) = $self->{dbh}->selectrow_array(
@@ -197,7 +199,10 @@ sub _queue_write ($self,$code) {
 
 sub enqueue_add ($self,$row,$live,$purpose,$batch=undef) {
   my $db = $self->{dbh};
-  my $hash = lc $row->{hash};
+  my $hash = $row->{hash};
+  if ( !valid_hash($hash,'queue ADD',root=>$self->{root}) ) {
+    return {ok=>0,problems=>[{error=>'Invalid infohash'}]};
+  }
   my $save = $purpose eq 'new' ? $row->{suggested_savepath}
            : $live && $live->{$hash} ? $live->{$hash}{save_path} : undef;
   my ($state,$error) = _add_state({%$row,hash=>$hash,purpose=>$purpose},$live);
@@ -800,6 +805,7 @@ sub duplicate_relocation ($class,$config,$scope,$number) {
 # Keeper consolidation can be planned, but a keeper must never itself be
 # in the active deletion set. A later executor must repeat checks at claim.
 sub _duplicate_guard ($self,$op,$pool,$conflict) {
+  if ( !valid_hash($op->{hash},'duplicate guard',root=>$self->{root}) ) { return 'Invalid infohash'; }
   my ($src,$keep,$dest) = @$op{qw(source_path keeper_path destination_path)};
   my $dir = "$self->{root}/queued_for_deletion";
   return 'Invalid deletion destination' unless dirname($dest) eq $dir && $dest =~ /[.]torrent\z/i;

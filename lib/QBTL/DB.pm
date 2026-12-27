@@ -2,6 +2,7 @@ package QBTL::DB;
 
 use v5.40;
 use common::sense;
+use QBTL::InfoHash qw( valid_hash );
 use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 
@@ -12,12 +13,14 @@ use File::Spec;
 
 # An indexed row is a snapshot. Only the live client can establish membership.
 sub qbt_info_by_hash ($self, $dbh, $hash) {
+  if ( !valid_hash($hash,'qbt_info_by_hash',client=>1) ) { return undef; }
   return $dbh->selectrow_hashref(
-    'SELECT * FROM API_torrents_info_index WHERE hash=?', undef, lc $hash);
+    'SELECT * FROM API_torrents_info_index WHERE hash=?', undef, $hash);
 }
 
 sub update_qbt_last ($self, $dbh, %arg) {
-  my $hash = lc($arg{hash} // die 'hash required');
+  my $hash = $arg{hash};
+  if ( !valid_hash($hash,'client state',client=>1) ) { return 0; }
   my $value = $arg{caller} // die 'caller required';
   $value .= ": $arg{error}" if length($arg{error} // '');
   return 0 + $dbh->do('UPDATE API_torrents_info_index SET qbt_last=? WHERE hash=?',
@@ -44,11 +47,12 @@ sub _legacy_identity ($row) {
 }
 
 sub best_local_torrent_file_for_hash ($self, $dbh, $hash) {
+  if ( !valid_hash($hash,'best_local_torrent_file_for_hash',client=>1) ) { return undef; }
   require QBTL::Process::Plan;
   require QBTL::Local::Parser;
   my $parser = QBTL::Local::Parser->new;
   my $rows = $dbh->selectall_arrayref("$local_select WHERE l.hash=? AND i.parse_ok=1",
-                                     {Slice=>{}}, lc $hash);
+                                     {Slice=>{}}, $hash);
   for my $row (sort { QBTL::Process::Plan::_rank($a) <=> QBTL::Process::Plan::_rank($b)
                        || $a->{path} cmp $b->{path} } @$rows) {
     next if $row->{path} =~ m{/(?:BT_backup|queued_for_deletion|problem_torrents)/}i;
@@ -272,9 +276,7 @@ sub _canonical_json ( $self, $value ) {
 }
 
 sub ensure_torrent ( $self, $dbh, $hash, $discovered_on, $discovered_by, ) {
-  die 'hash is required'
-      if !defined $hash
-      || $hash eq '';
+  if ( !valid_hash($hash,'register torrent',client=>1) ) { return undef; }
 
   die 'discovered_on is required'
       if !defined $discovered_on
@@ -431,8 +433,9 @@ sub P_API_torrents_info ( $class ) {
 
         my $hash = $row->{hash};
 
-        die 'API::torrents_info row requires hash'
-            if !defined $hash || $hash eq '';
+        if ( !valid_hash($hash,'client inventory storage',client=>1) ) {
+          die 'API::torrents_info row requires hash in canonical form';
+        }
 
         push @prepared, {hash => $hash, row => $row};
       }
@@ -534,8 +537,7 @@ sub _S_producer ( $self, $dbh, %arg ) {
   die 'producer descriptor is required'
       if ref( $descriptor ) ne 'HASH';
 
-  die 'hash is required'
-      if !defined $hash || $hash eq '';
+  if ( !valid_hash($hash,'metadata storage',client=>1) ) { die 'Invalid infohash'; }
 
   die 'fetched_on is required'
       if !defined $fetched_on || $fetched_on eq '';
@@ -807,6 +809,9 @@ WHERE path = ?
 SQL
     );
 
+    if ( defined $row->{hash} && !valid_hash($row->{hash},'local metadata',path=>$row->{path}) ) {
+      die 'Invalid local infohash';
+    }
     $hash_sth->execute( $row->{hash}, $row->{path}, );
 
     die "local torrent path is not stored: $row->{path}"
@@ -911,8 +916,7 @@ sub S_LOC_hash_values ( $self, $dbh, %arg ) {
   my $hash   = $arg{hash};
   my $values = $arg{values} // [];
 
-  die 'hash is required'
-      if !defined $hash || $hash eq '';
+  if ( !valid_hash($hash,'local observations') ) { die 'Invalid infohash'; }
 
   die 'values must be an array reference'
       if ref $values ne 'ARRAY';

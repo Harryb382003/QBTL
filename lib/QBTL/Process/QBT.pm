@@ -2,6 +2,7 @@ package QBTL::Process::QBT;
 
 use v5.40;
 use common::sense;
+use QBTL::InfoHash qw( valid_hash text_hash );
 use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 
@@ -78,7 +79,7 @@ sub _API_torrents_fetch ( $self, $method, %arg ) {
           action   => "qbt_torrents_$method",
           method   => $method,
           problems => [ {error => 'hash is required'}, ],}
-      if $method ne 'info' && ( !defined $hash || $hash eq '' );
+      if $method ne 'info' && !valid_hash($hash, 'client request', client=>1);
 
   if ( $method eq 'trackers' && $arg{private} ) {
     return {
@@ -149,6 +150,13 @@ failed"}, ]
 }
 
 sub info ( $self, %params ) {
+  if ( defined $params{hashes} ) {
+    my @ids = split /[|]/, $params{hashes}, -1;
+    if ( !@ids ) { @ids = (''); }
+    if ( grep { !valid_hash($_,'client filter',client=>1) } @ids ) {
+      return {ok=>0,problems=>[{error=>'Invalid infohash filter'}]};
+    }
+  }
   return $self->_API_torrents_fetch( 'info', params => \%params );
 }
 
@@ -165,11 +173,13 @@ sub live_inventory ($self,%params) {
   }
   my %live;
   for my $row (@$rows) {
-    if ( ref($row) ne 'HASH' || ($row->{hash} // '') !~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/i ) {
-      report_error( operation => 'live inventory', message => 'Invalid inventory row or infohash' );
-      return undef;
+    my $hash = ref($row) eq 'HASH' ? $row->{hash} : undef;
+    if ( !valid_hash($hash,'live inventory',client=>1) ) {
+      # A bad response to an ADD lookup must never imply a new download.
+      if ( defined $params{hashes} ) { return undef; }
+      next;
     }
-    $live{lc $row->{hash}} = {total_size=>$row->{total_size},save_path=>$row->{save_path}};
+    $live{$hash} = {total_size=>$row->{total_size},save_path=>$row->{save_path}};
   }
   return \%live;
 }
@@ -229,13 +239,27 @@ sub refresh_API_torrents_metadata ( $self, %arg ) {
           ],}
       if !$info->{ok};
 
+  my $invalid = 0;
+  if ( ref($info->{rows}) eq 'ARRAY' ) {
+    my @valid;
+    for my $row (@{$info->{rows}}) {
+      my $id = ref($row) eq 'HASH' ? $row->{hash} : undef;
+      if ( !valid_hash($id,'client refresh',client=>1) ) {
+        $invalid++;
+        next;
+      }
+      push @valid,$row;
+    }
+    if ( $invalid && !@valid ) { return $reject->('No valid infohashes in refresh'); }
+    $info = {%$info, rows=>\@valid};
+  }
   # A targeted refresh must never overwrite unrelated rows if the API
   # ignores the filter, returns an empty array or sends malformed data.
   my $only = $arg{info_params}{hashes};
   if (defined $only && $only !~ /[|]/) {
     my $rows = $info->{rows};
     return $reject->('Expected exactly the requested infohash')
-      unless ref($rows) eq 'ARRAY' && @$rows == 1 && ref($rows->[0]) eq 'HASH'
+      unless !$invalid && ref($rows) eq 'ARRAY' && @$rows == 1 && ref($rows->[0]) eq 'HASH'
         && ($rows->[0]{hash} // '') eq $only;
   }
 
@@ -276,6 +300,11 @@ sub refresh_API_torrents_metadata ( $self, %arg ) {
   };
 
   my %tracker;
+  if ( $invalid ) {
+    $summary->{ok} = 0;
+    $summary->{preserved_existing} = $invalid;
+    push @{$summary->{problems}}, {error=>"$invalid invalid client infohashes"};
+  }
   my %public_tracker;
   my %private_tracker;
 
@@ -549,7 +578,10 @@ sub with_qbt_log_context ( $self, %arg ) {
 sub add ($self,%arg) {
   my $target = $self->_resolve_add_target(%arg);
   return $target unless $target->{ok};
-  my $hash = lc $target->{hash};
+  my $hash = $target->{hash};
+  if ( !valid_hash($hash,'ADD discovery') ) {
+    return {ok=>0,problems=>[{error=>'Invalid infohash'}]};
+  }
   my $live = eval { $self->live_inventory(hashes=>$hash) };
   if ( $@ ) {
     report_error( operation => 'ADD discovery', message => "$@", hash => $hash );
@@ -576,8 +608,10 @@ sub add ($self,%arg) {
 # recovery. Always request fresh evidence for this exact hash, even after
 # an apparent failure. Never use a cached row as proof of success.
 sub reconcile_add ($self,%arg) {
-  my $hash = lc($arg{hash} // die 'hash required');
-  die 'Invalid infohash' unless $hash =~ /\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z/;
+  my $hash = $arg{hash};
+  if ( !valid_hash($hash,'ADD reconciliation',client=>1) ) {
+    return {ok=>0,confirmed=>0,error=>'Invalid infohash'};
+  }
   my $interpret = $self->_interpret_add_context($arg{context} // {});
   my $refresh = $self->refresh_API_torrents_metadata(
     db=>$arg{db},dbh=>$arg{dbh},info_params=>{hashes=>$hash});
@@ -595,8 +629,11 @@ sub _resolve_add_target ( $self, %arg ) {
   my $dbh   = $arg{dbh}   // die 'dbh is required';
   my $input = $arg{input} // '';
 
-  if ( $input =~ /\A[0-9a-fA-F]{40}\z/ ) {
-    my $hash = lc $input;
+  if ( $input !~ m{[/]} && $input !~ /[.]torrent\z/i && ($input =~ /[\r\n]/ || !-f $input) ) {
+    my $hash = text_hash($input);
+    if ( !valid_hash($hash,'ADD input') ) {
+      return {ok=>0,problems=>[{error=>'Invalid infohash'}]};
+    }
     my $row  = $db->best_local_torrent_file_for_hash( $dbh, $hash );
 
     return {

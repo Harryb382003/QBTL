@@ -2,6 +2,7 @@ package QBTL::Process::Metadata;
 
 use v5.40;
 use common::sense;
+use QBTL::InfoHash qw( valid_hash );
 use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 
@@ -157,6 +158,7 @@ sub infill_known_exports ( $self, %arg ) {
       my $keeper_by_hash = $bucket->{keeper_by_hash} // {};
 
       for my $hash ( sort keys %{$keeper_by_hash} ) {
+        if ( !valid_hash($hash,'metadata infill') ) { next; }
         my $keeper = $keeper_by_hash->{$hash};
         next if ref $keeper ne 'HASH';
 

@@ -277,4 +277,21 @@ subtest 'failed torrents info does not touch the database' => sub {
   is $db->calls, [], 'database is untouched';
 };
 
+subtest 'invalid client identity isolates one record' => sub {
+  require File::Temp;
+  local $QBTL::Process::Errors::ROOT = File::Temp::tempdir(CLEANUP=>1);
+  my $id = 'a' x 40;
+  my $qbt = Local::QBT->new(responses=>{
+    info=>{ok=>1,rows=>[{hash=>uc $id},{hash=>$id,private=>1}]},
+    files=>{$id=>{ok=>1,rows=>[]}},
+    properties=>{$id=>{ok=>1,properties=>{}}},
+  });
+  my $db = Local::DB->new;
+  my $result = $qbt->refresh_API_torrents_metadata(db=>$db,dbh=>'dbh');
+  ok !$result->{ok}, 'partial failure visible';
+  is $result->{info_stored},1,'valid sibling stored';
+  is $db->calls->[0]{payload},[{hash=>$id,private=>1}],'only canonical row reaches SQL';
+  is $qbt->live_inventory(hashes=>$id),undef,'invalid targeted response cannot authorize ADD';
+};
+
 done_testing;

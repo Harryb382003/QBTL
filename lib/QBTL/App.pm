@@ -2,6 +2,7 @@ package QBTL::App;
 
 use v5.40;
 use common::sense;
+use QBTL::InfoHash qw( valid_hash text_hash );
 use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 
@@ -685,7 +686,8 @@ sub run_cli ( $self, @argv ) {
     }
 
     if ( $subcmd eq 'set' ) {
-      my $hash  = shift @argv;
+      my $hash = text_hash(shift @argv);
+      if ( !valid_hash($hash,'manual metadata') ) { warn "Invalid infohash\n"; return 1; }
       my $key   = shift @argv;
       my $value = join( ' ', @argv );
 
@@ -699,14 +701,16 @@ sub run_cli ( $self, @argv ) {
     }
 
     if ( $subcmd eq 'get' ) {
-      my $hash = shift @argv;
+      my $hash = text_hash(shift @argv);
+      if ( !valid_hash($hash,'manual metadata') ) { warn "Invalid infohash\n"; return 1; }
 
       return $self->{renderer}->manual_values_for_hash(
                                 $self->metadata->get_manual( hash => $hash, ) );
     }
 
     if ( $subcmd eq 'unset' ) {
-      my $hash = shift @argv;
+      my $hash = text_hash(shift @argv);
+      if ( !valid_hash($hash,'manual metadata') ) { warn "Invalid infohash\n"; return 1; }
       my $key  = shift @argv;
 
       return

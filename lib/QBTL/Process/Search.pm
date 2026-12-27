@@ -2,6 +2,7 @@ package QBTL::Process::Search;
 
 use v5.40;
 use common::sense;
+use QBTL::InfoHash qw( valid_hash text_hash );
 use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 
@@ -36,7 +37,11 @@ sub search ( $self, %arg ) {
 
   return $self->db_process->with_db(
     sub ( $db, $dbh ) {
-      if ( $field eq 'hash' && defined $input && $input =~ /\A[0-9A-Fa-f]{40}\z/ ) {
+      if ( $field eq 'hash' ) {
+        $input = text_hash($input);
+        if ( !valid_hash($input,'hash search') ) {
+          return {ok=>0,action=>'search',problems=>[{error=>'Invalid infohash'}]};
+        }
         return $self->_search_hash( $db, $dbh, $input );
       }
 
@@ -208,8 +213,7 @@ sub _refresh_hash_as_name_inventory ( $self, $db, $dbh ) {
   my ( $torrent_files, $missing ) = ( 0, 0 );
 
   for my $hash ( @{$hashes} ) {
-    next if !defined $hash;
-    next if $hash !~ /\A[0-9A-Fa-f]{40}\z/;
+    if ( !valid_hash($hash,'backup search') ) { next; }
 
     my $exists = -e "$dir/$hash.torrent" ? 1 : 0;
 

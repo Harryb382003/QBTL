@@ -12,6 +12,7 @@ use lib File::Spec->catdir( $FindBin::Bin, '..', '..', 'lib' );
 use QBTL::DB;
 
 my $temp_dir = tempdir( CLEANUP => 1 );
+local $QBTL::Process::Errors::ROOT = $temp_dir;
 my $db = QBTL::DB->new(
      db_path       => File::Spec->catfile( $temp_dir, 'qbtl.db' ),
      migration_dir =>

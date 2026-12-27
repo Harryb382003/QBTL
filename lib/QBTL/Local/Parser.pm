@@ -2,6 +2,7 @@ package QBTL::Local::Parser;
 
 use v5.40;
 use common::sense;
+use QBTL::InfoHash qw( valid_hash );
 use feature qw( signatures );
 
 use Bencode        qw( bdecode bencode );
@@ -505,9 +506,9 @@ sub parse_file ( $self, $path ) {
   if ( $path =~ /\.fastresume\z/i ) {
     $file_type = 'fastresume';
 
-    ( $hash ) = $path =~ m{([0-9a-f]{40})\.fastresume\z};
+    ( $hash ) = $path =~ m{(?:\A|/)([^/]*)\.fastresume\z};
 
-    if ( !$hash ) {
+    if ( !valid_hash($hash,'fastresume filename',path=>$path) ) {
       return {
         ok        => 0,
         file_type => $file_type,

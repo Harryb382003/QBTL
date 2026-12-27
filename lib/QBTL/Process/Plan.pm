@@ -2,6 +2,7 @@ package QBTL::Process::Plan;
 
 use v5.40;
 use common::sense;
+use QBTL::InfoHash qw( valid_hash );
 use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 use Cwd qw( abs_path );
@@ -123,6 +124,7 @@ sub cached ($self, $cache, $qbt, $scope) {
       $self->_propose('problems',$row,'cached bdecode failure');
       next;
     }
+    if ( !valid_hash($row->{hash},'cached inventory',path=>$path,root=>$self->{root}) ) { next; }
     my $meta = $metadata{$row->{md5}};
     next unless $meta && $row->{hash} && $row->{hash} eq $meta->{hash};
     $row->{torrent_name} = $meta->{torrent_name};
@@ -205,6 +207,10 @@ sub classify ($self, $parser, $store) {
       push @{$self->{errors}}, "Keeper changed: $path";
       next;
     }
+    if ( $parse->{ok} && !valid_hash($parse->{hash},'classify torrent',path=>$path,root=>$self->{root}) ) {
+      push @{$self->{errors}}, "Invalid infohash for $path";
+      next;
+    }
     $store->($keeper, $parse) unless $cached && $cached->{parse_ok};
     if (!$parse->{ok}) {
       if (($parse->{problem} // '') =~ /^bdecode failed:/) {
@@ -228,7 +234,7 @@ sub classify ($self, $parser, $store) {
       $self->{counts}{duplicates}++;
       $self->_propose('duplicates', $other, 'byte-identical duplicate', $keeper);
     }
-    push @{$self->{keepers}{lc $parse->{hash}}}, $keeper;
+    push @{$self->{keepers}{$parse->{hash}}}, $keeper;
   }
 }
 
@@ -245,7 +251,9 @@ sub valid_source ($parser, $row) {
     report_error( message => "$@", path => $path, operation => 'validate repair source' );
   }
   return $parsed && $parsed->{ok} && $parsed->{recovery_metadata_ok}
-    && lc($parsed->{hash}) eq lc($row->{hash})
+    && valid_hash($row->{hash},'source inventory',path=>$path)
+    && valid_hash($parsed->{hash},'source parser',path=>$path)
+    && $parsed->{hash} eq $row->{hash}
     && (fingerprint($path) // '') eq $row->{fingerprint};
 }
 
