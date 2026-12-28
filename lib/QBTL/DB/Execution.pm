@@ -105,12 +105,29 @@ sub execute_add_task ($self,$id,$client,$db,$dbh) {
     %QBTL::Process::Errors::CONTEXT, category => 'add', plan => $plan, batch => $row->{add_batch_id},
     task => $id, hash => $hash, path => $row->{source_path},
   );
+  return QBTL::Process::Errors::queue_operation(
+    sub { $self->_submit_add($row,$client,$db,$dbh) }, operation=>'execute ADD');
+}
+
+sub _submit_add ($self,$row,$client,$db,$dbh) {
+  my ($id,$hash) = @$row{qw(id hash)};
+  my $blocked = sub ($why,$reported=0) {
+    if (!$reported) {
+      report_error(operation=>'ADD preflight',condition=>'add_rejected',
+        operation_status=>'blocked',message=>$why,path=>$row->{source_path});
+    }
+    return {ok=>0,message=>$why};
+  };
   my $live = eval { $client->live_inventory(hashes=>$hash) };
   if ( $@ ) {
     report_error( operation => 'ADD inventory', message => "$@" );
   }
-  return $blocked->('Live inventory unavailable or mismatched')
-    if !defined $live || grep { $_ ne $hash } keys %$live;
+  # The API logs transport and decoding failures. An unrelated response
+  # must never be interpreted as an empty inventory.
+  if (!defined $live) { return $blocked->('Live inventory unavailable or mismatched',1); }
+  if (ref($live) ne 'HASH' || grep { $_ ne $hash || ref($live->{$_}) ne 'HASH' } keys %$live) {
+    return $blocked->('Live inventory unavailable or mismatched');
+  }
   my ($state,$error) = _add_state($row,$live);
   return $blocked->($error) unless $state eq 'pending';
   my $save = $row->{purpose} eq 'repair' ? $live->{$hash}{save_path} : $row->{save_path};
@@ -123,7 +140,7 @@ sub execute_add_task ($self,$id,$client,$db,$dbh) {
   if (!$read->{ok}) {
     report_error(operation=>'ADD preflight',condition=>$read->{condition},
       path=>$row->{source_path},message=>$read->{problem},errno=>$read->{errno});
-    return $blocked->('Source unreadable');
+    return $blocked->('Source unreadable',1);
   }
   my $bytes = $read->{bytes};
   return $blocked->('Source changed during preflight')
@@ -138,6 +155,7 @@ sub execute_add_task ($self,$id,$client,$db,$dbh) {
   return $blocked->('Task no longer eligible') unless $claimed == 1;
   my $reply = eval { $client->api->submit_one_file($bytes,$save) };
   my $submission_error = "$@";
+  if (ref($reply) ne 'HASH') { $reply = undef; }
   my @verification_errors;
   # A rejected tracker merge may still repair missing metadata. Retry only
   # reads, never the POST, even after a timeout or an unexpected response.
@@ -149,14 +167,27 @@ sub execute_add_task ($self,$id,$client,$db,$dbh) {
     if ( $@ ) {
       push @verification_errors, "$@";
     }
-    last if $result && $result->{confirmed};
+    if (ref($result) ne 'HASH') { $result = undef; }
+    if ($result && $result->{confirmed}) { last; }
   }
   my $done = $result && $result->{confirmed};
   my $status = $done ? 'completed' : 'unconfirmed';
   my $reason = !$done ? 'Verify live metadata before any further action'
              : !$result->{ok} ? 'Metadata confirmed, secondary refresh incomplete' : undef;
-  $audit->do(q{UPDATE add_queue SET status=?,reason=?,finished_on=?,http_code=?
+  # A lost claim is as serious as a write error after submission.
+  # Keep the original attempt durable and require manual reconciliation.
+  my $saved = eval {
+    $audit->do(q{UPDATE add_queue SET status=?,reason=?,finished_on=?,http_code=?
                WHERE id=? AND status='running'},undef,$status,$reason,time,$reply ? $reply->{code} : undef,$id);
+  };
+  my $cause = $@;
+  if (!defined $saved || $saved != 1) {
+    my $failure = "ADD task $id outcome not recorded after submission. Review before retrying.\n";
+    if ($cause) { $failure .= $cause; }
+    report_error(operation=>'record ADD outcome',condition=>'queue_failed',
+      operation_status=>'review',message=>$failure,rethrow=>1);
+    die $failure;
+  }
   # Report only after persisting the verified outcome. Never resubmit here.
   if ( $submission_error || !$reply || !$reply->{ok} || ( $reply->{body} // '' ) =~ /^Fails\./ ) {
     report_error( operation => 'ADD submission', operation_status => $status,
@@ -207,14 +238,26 @@ sub enqueue_add ($self,$row,$live,$purpose,$batch=undef) {
   my $save = $purpose eq 'new' ? $row->{suggested_savepath}
            : $live && $live->{$hash} ? $live->{$hash}{save_path} : undef;
   my ($state,$error) = _add_state({%$row,hash=>$hash,purpose=>$purpose},$live);
-  return {ok=>0,status=>$state,problems=>[{error=>$error}]} if $state eq 'stale';
+  if ($state eq 'stale') {
+    report_error(root=>$self->{root},operation=>'queue ADD',condition=>'add_rejected',
+      operation_status=>$state,message=>$error,hash=>$hash,path=>$row->{path});
+    return {ok=>0,status=>$state,problems=>[{error=>$error}]};
+  }
   return $self->_queue_write(sub {
     return {ok=>0,problems=>[{error=>'ADD already held for offline volume'}]}
       if $db->selectrow_array("SELECT 1 FROM volume_holds WHERE action='add' AND hash=?",undef,$hash);
     my $old = $db->selectrow_hashref(q{SELECT * FROM add_queue WHERE hash=?
         AND status IN ('pending','deferred','running','unconfirmed','transferred')},undef,$hash);
-    return {ok=>0,problems=>[{error=>"Review ADD $old->{id} before retrying"}]}
-      if $old && ($old->{attempted_on} || $old->{status} eq 'transferred');
+    # Volume holds are routine. A previous submission instead requires
+    # an explicit review, even if its final outcome is unknown.
+    if ($old && ($old->{attempted_on} || $old->{status} eq 'transferred')) {
+      my $why = "Review ADD $old->{id} before retrying";
+      if ($old->{attempted_on}) {
+        report_error(root=>$self->{root},operation=>'queue ADD',condition=>'add_rejected',
+          operation_status=>'review',message=>$why,hash=>$hash,task=>$old->{id},batch=>$old->{add_batch_id});
+      }
+      return {ok=>0,problems=>[{error=>$why}]};
+    }
     return {ok=>0,problems=>[{error=>'ADD held pending volume revalidation'}]}
       if $old && QBTL::DB::Volumes::held($db,'add',$old->{id});
     if ($old && $old->{purpose} eq $purpose && $old->{source_path} eq $row->{path}
@@ -224,7 +267,10 @@ sub enqueue_add ($self,$row,$live,$purpose,$batch=undef) {
       return {ok=>1,reused=>1,%{$self->add_tasks($old->{id})->[0]}};
     }
     if ($old) {
-      return {ok=>0,problems=>[{error=>"Review or cancel active ADD $old->{id} first"}]};
+      my $why = "Review or cancel active ADD $old->{id} first";
+      report_error(root=>$self->{root},operation=>'queue ADD',condition=>'add_rejected',
+        operation_status=>'review',message=>$why,hash=>$hash,task=>$old->{id},batch=>$old->{add_batch_id});
+      return {ok=>0,problems=>[{error=>$why}]};
     }
     $db->do(q{INSERT INTO add_queue
       (id,hash,source_path,fingerprint,purpose,batch_id,created_on,checked_on,status,reason,save_path)
@@ -722,6 +768,7 @@ sub execute_duplicate_batch ($self,$config,$number) {
 
 # Commit the claim first so a second invocation cannot repeat the move.
 sub execute_duplicate ($self,$config,$number,$batch=undef) {
+  local $QBTL::Process::Errors::ROOT = $self->{root};
   my $preview = __PACKAGE__->duplicate_relocation($config,'task',$number);
   my ($op) = @{$preview->{items}};
   return (1,'Batch membership changed') if defined $batch && $op->{batch_id} != $batch;
@@ -750,11 +797,16 @@ sub execute_duplicate ($self,$config,$number,$batch=undef) {
     1;
   };
   my $error = $ok ? undef : ($@ || 'Move failed');
-  QBTL::DB->_in_transaction($db,sub {
-    $db->do(q{UPDATE execution_queue SET status=?,last_error=? WHERE id=? AND status='running'},
-      undef,$ok ? 'completed' : 'failed',$error,$op->{id});
-    _batch_status($db);
-  });
+  QBTL::Process::Errors::queue_operation(sub {
+    QBTL::DB->_in_transaction($db,sub {
+      my $saved = $db->do(q{UPDATE execution_queue SET status=?,last_error=? WHERE id=? AND status='running'},
+        undef,$ok ? 'completed' : 'failed',$error,$op->{id});
+      if ($saved != 1) {
+        die "Duplicate task $number outcome not recorded. Review both paths.\n";
+      }
+      _batch_status($db);
+    });
+  },operation=>'record duplicate outcome');
   if ( !$ok ) {
     report_error( root => $self->{root}, message => $error, operation => 'duplicate relocation',
                   operation_status => 'failed' );

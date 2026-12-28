@@ -583,6 +583,21 @@ sub run_cli ( $self, @argv ) {
   );
   QBTL::Process::Errors::begin_error_run();
   my $cmd = shift @argv // 'help';
+  if ($cmd eq 'queue' || ($cmd eq 'qbt' && ($argv[0] // '') eq 'add')) {
+    my $category = $argv[0] // '';
+    if ($category !~ /\A(?:add|duplicates|restoration|problems|consolidate|volume_offline|plan)\z/) {
+      $category = 'queue';
+    }
+    my %context = (category=>$category, operation=>$cmd eq 'queue' ? 'queue command' : 'ADD discovery');
+    if (($argv[1] // '') =~ /\A(?:task|batch)\z/ && ($argv[2] // '') =~ /\A[0-9]+\z/) {
+      $context{$argv[1]} = $argv[2];
+    }
+    return QBTL::Process::Errors::queue_operation(sub { $self->_dispatch($cmd,@argv) },%context);
+  }
+  return $self->_dispatch($cmd,@argv);
+}
+
+sub _dispatch ($self,$cmd,@argv) {
 
   if ($cmd eq 'local' && @argv && $argv[0] eq 'reconcile') {
     if (@argv != 2 || $argv[1] !~ /\A--(?:dry-run|apply)\z/) {
@@ -841,6 +856,8 @@ sub run_cli ( $self, @argv ) {
       my $connect = $db->connect;
 
       if ( !$connect->{ok} ) {
+        report_error(operation=>'ADD database connection',condition=>'queue_failed',
+          operation_status=>'failed',message=>'Could not connect to inventory database');
         return $self->{renderer}->qbt_add(
           {
             ok       => 0,

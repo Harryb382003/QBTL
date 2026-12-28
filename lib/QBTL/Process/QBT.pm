@@ -551,7 +551,14 @@ sub with_qbt_log_context ( $self, %arg ) {
 # into a fresh download if the user removes the torrent in qBittorrent.
 sub add ($self,%arg) {
   my $target = $self->_resolve_add_target(%arg);
-  return $target unless $target->{ok};
+  if (!$target->{ok}) {
+    # Invalid hashes have already been reported by QBTL::InfoHash.
+    if ($target->{status}) {
+      report_error(operation=>'ADD target',condition=>'add_rejected',operation_status=>$target->{status},
+        hash=>$target->{hash},path=>$target->{problems}[0]{path},message=>$target->{problems}[0]{error});
+    }
+    return $target;
+  }
   my $hash = $target->{hash};
   if ( !valid_hash($hash,'ADD discovery') ) {
     return {ok=>0,problems=>[{error=>'Invalid infohash'}]};
@@ -560,12 +567,21 @@ sub add ($self,%arg) {
   if ( $@ ) {
     report_error( operation => 'ADD discovery', message => "$@", hash => $hash );
   }
-  return {ok=>0,problems=>[{error=>'Cannot determine ADD purpose while offline'}]}
-    unless defined $live && !grep { $_ ne $hash } keys %$live;
+  if (!defined $live) {
+    return {ok=>0,problems=>[{error=>'Cannot determine ADD purpose while offline'}]};
+  }
+  if (ref($live) ne 'HASH' || grep { $_ ne $hash || ref($live->{$_}) ne 'HASH' } keys %$live) {
+    my $error = 'Unexpected inventory for requested ADD hash';
+    report_error(operation=>'ADD discovery',hash=>$hash,message=>$error,operation_status=>'rejected');
+    return {ok=>0,problems=>[{error=>$error}]};
+  }
   my $current = $live->{$hash};
   if ($current && !QBTL::Process::Plan::needs_metadata($current)) {
-    return {ok=>0,problems=>[{error=>'Missing or invalid total_size'}]}
-      unless ($current->{total_size} // '') =~ /\A[0-9]+\z/;
+    if (($current->{total_size} // '') !~ /\A[0-9]+\z/) {
+      report_error(operation=>'ADD discovery',hash=>$hash,message=>'Missing or invalid total_size',
+        operation_status=>'rejected');
+      return {ok=>0,problems=>[{error=>'Missing or invalid total_size'}]};
+    }
     return {ok=>1,status=>'already_loaded_running',message=>'Already loaded with metadata. No ADD queued.'};
   }
   # Repairs retain qBt's location. A payload search is only a suggestion
@@ -647,7 +663,7 @@ sub _resolve_add_target ( $self, %arg ) {
           ok       => 0,
           action   => 'qbt_add',
           status   => 'torrent_file_not_readable',
-          problems => [ {error => "Torrent file is not readable: $input"} ],}
+          problems => [ {path=>$path,error => "Torrent file is not readable: $input"} ],}
       if !-f $path || !-r $path;
 
   my $row = $db->local_torrent_file_by_path( $dbh, $path );
@@ -658,6 +674,7 @@ sub _resolve_add_target ( $self, %arg ) {
     status   => 'torrent_file_not_scanned',
     problems => [
       {
+       path => $path,
        error =>
            'Torrent file is not in the local scan DB; run qbtl local scan first'
       }
