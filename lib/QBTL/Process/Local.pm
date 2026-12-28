@@ -97,7 +97,9 @@ sub _scan_common ( $self, %arg ) {
 
   if ( !$scan->{ok} ) {
     for my $problem ( @{ $scan->{problems} // [] } ) {
-      report_error( operation => 'discovery', path => $arg{path}, message => $problem );
+      my $condition = $scan->{backend} eq 'path' ? 'filesystem_failed' : 'subprocess_failed';
+      report_error(operation=>'discovery',path=>$arg{path},message=>$problem,
+                   condition=>$condition,errno=>$scan->{errno},operation_status=>'failed');
     }
     return {
             ok               => 0,
@@ -312,8 +314,10 @@ sub _store_fastresume_path ( $self, %arg ) {
   my @stat     = stat( $path );
 
   if ( !@stat ) {
-    report_error( message => "stat failed for $path: $!", path => $path, errno => 0 + $! );
-    push @$problem, "stat failed for $path: $!";
+    my $failure = "stat failed for $path: $!";
+    report_error(operation=>'fastresume stat',condition=>'filesystem_failed',
+      message=>$failure,path=>$path,errno=>0+$!);
+    push @$problem,$failure;
     return {stored => 0, parsed => 0, parse_problem => 0,};
   }
 
@@ -353,6 +357,11 @@ sub _store_fastresume_path ( $self, %arg ) {
   }
 
   my $parse = $self->parser->parse_file( $path );
+  if (($parse->{condition} // '') eq 'filesystem_failed') {
+    _report_parse_error($parse,$path);
+    push @$problem,"Cannot read $path: $parse->{problem}";
+    return {stored=>1,parsed=>0,parse_problem=>0};
+  }
 
   if ( !$parse->{ok} ) {
     _report_parse_error( $parse, $path );
@@ -418,6 +427,7 @@ sub _planning_cache ($dbh) {
 sub _report_parse_error ( $parse, $path ) {
   return has_error(
     message => $parse->{problem} // 'unknown parse failure',
+    condition => $parse->{condition}, errno => $parse->{errno}, operation=>'parse local file',
     path    => $path,
     source  => $parse->{problem_source} // 'QBTL::Local::Parser',
     line    => $parse->{problem_line},

@@ -2,11 +2,11 @@ package QBTL::DB::Execution;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::FileIO ();
 use QBTL::InfoHash qw( valid_hash );
 use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 use Cwd ();
-use File::Compare qw( compare );
 use File::Basename qw( dirname );
 use QBTL::Process::Plan;
 use QBTL::Process::Preflight;
@@ -119,12 +119,13 @@ sub execute_add_task ($self,$id,$client,$db,$dbh) {
   return $blocked->('Repair save path missing') if $row->{purpose} eq 'repair' && !length($save // '');
   # Freeze the validated file for multipart upload. Do not reopen the path
   # after claiming the task or allow a missing file to become a URL add.
-  open my $fh,'<:raw',$row->{source_path} or do {
-    report_error( operation => 'ADD preflight', message => "Source unreadable: $!", errno => 0 + $! );
+  my $read = QBTL::Process::FileIO::read_file($row->{source_path});
+  if (!$read->{ok}) {
+    report_error(operation=>'ADD preflight',condition=>$read->{condition},
+      path=>$row->{source_path},message=>$read->{problem},errno=>$read->{errno});
     return $blocked->('Source unreadable');
-  };
-  my $bytes = do { local $/; <$fh> };
-  close $fh;
+  }
+  my $bytes = $read->{bytes};
   return $blocked->('Source changed during preflight')
     unless length($bytes // '') == -s $row->{source_path}
       && (QBTL::Process::Plan::fingerprint($row->{source_path}) // '') eq $row->{fingerprint};
@@ -883,8 +884,13 @@ sub _assess ($self,$rows,$reserve,$fetch) {
         ($state,$error) = ('deferred','destination unavailable');
       } elsif (defined $op->{destination_device} && ($device // '') ne $op->{destination_device}) {
         ($state,$error) = ('deferred','destination volume changed');
-      } elsif ($op->{action} eq 'duplicates' && compare($op->{source_path},$op->{keeper_path}) != 0) {
-        ($state,$error) = ('stale','byte comparison failed');
+      } elsif ($op->{action} eq 'duplicates') {
+        my $cmp = QBTL::Process::FileIO::compare_files($op->{source_path},$op->{keeper_path},'duplicate preflight');
+        if ($cmp < 0) {
+          ($state,$error) = ('deferred','byte comparison unavailable');
+        } elsif ($cmp > 0) {
+          ($state,$error) = ('stale','byte comparison failed');
+        }
       } elsif ($op->{action} eq 'restoration') {
         my $hash = $op->{hash};
         if (!$live) {

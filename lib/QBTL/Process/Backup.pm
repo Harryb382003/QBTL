@@ -2,6 +2,7 @@ package QBTL::Process::Backup;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::FileIO ();
 use feature qw( signatures );
 use Cwd qw( abs_path );
 use Digest::MD5;
@@ -78,6 +79,7 @@ sub _evaluate ($path,$name,$parser,$files) {
   if (!$before || !$parsed || !$parsed->{ok}) {
     $result->{status} = 'unreadable or invalid torrent';
     report_error(operation=>'BT_backup housekeeping',path=>$path,
+      condition=>$parsed->{condition},errno=>$parsed->{errno},
       message=>$@ || $parsed->{problem} || $result->{status});
     return $result;
   }
@@ -91,9 +93,19 @@ sub _evaluate ($path,$name,$parser,$files) {
     if (($row->{hash} // '') ne $hash) { next; }
     my $other = $row->{path};
     my @dst = stat $other;
-    if (!@src || !@dst || -l $other || ($src[0] == $dst[0] && $src[1] == $dst[1])) { next; }
-    my $cmp = compare($path,$other);
-    if ($cmp < 0 || (QBTL::Process::Plan::fingerprint($other) // '') ne $row->{fingerprint}) { next; }
+    if (!@src || !@dst) {
+      report_error(operation=>'BT_backup comparison',path=>$path,keeper_path=>$other,
+        message=>'Comparison path unavailable',condition=>'filesystem_failed');
+      next;
+    }
+    if (-l $other || ($src[0] == $dst[0] && $src[1] == $dst[1])) { next; }
+    my $cmp = QBTL::Process::FileIO::compare_files($path,$other,'BT_backup comparison');
+    if ($cmp < 0) { next; }
+    if ((QBTL::Process::Plan::fingerprint($other) // '') ne $row->{fingerprint}) {
+      report_error(operation=>'BT_backup comparison',path=>$other,
+        message=>'Keeper changed during inspection',condition=>'filesystem_failed');
+      next;
+    }
     if ($cmp == 0) {
       push @{$result->{matches}},$other;
     } else {
@@ -101,6 +113,8 @@ sub _evaluate ($path,$name,$parser,$files) {
     }
   }
   if ((QBTL::Process::Plan::fingerprint($path) // '') ne $before) {
+    report_error(operation=>'BT_backup comparison',path=>$path,
+      message=>'Source changed during inspection',condition=>'filesystem_failed');
     return {name=>$name,status=>'changed during inspection',matches=>[],variants=>0};
   }
   if (@{$result->{matches}}) {

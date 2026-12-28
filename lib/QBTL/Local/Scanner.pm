@@ -3,8 +3,7 @@ package QBTL::Local::Scanner;
 use v5.40;
 use common::sense;
 use feature            qw( signatures );
-use Encode             qw(decode);
-use String::ShellQuote qw( shell_quote );
+use QBTL::Process::Probe ();
 
 use File::Spec;
 
@@ -37,6 +36,21 @@ sub _empty_types () {
   return {
           torrent    => {count => 0, paths => [],},
           fastresume => {count => 0, paths => [],},};
+}
+
+sub _collect ($type,$kind,$problems,$root,$separator,@cmd) {
+  my $paths = eval { QBTL::Process::Probe::paths($separator,1,@cmd) };
+  if (!$paths) {
+    push @$problems,".$kind discovery: $@";
+    return;
+  }
+  my @matches;
+  for my $found (@$paths) {
+    my $absolute = File::Spec->rel2abs($found);
+    if (defined $root && index($absolute,"$root/") != 0) { next; }
+    push @matches,$absolute;
+  }
+  $type->{$kind} = {count=>scalar @matches, paths=>[sort @matches]};
 }
 
 sub _find_torrents ( $self, %arg ) {
@@ -75,30 +89,8 @@ whole filesystem'
 
   for my $kind ( @type ) {
     my $suffix = _suffix_for_type( $kind );
-    my @path;
-
-    open my $fh, '-|', $find, $path, '-type', 'f', '-iname', "*.$suffix", '-print0'
-        or do {
-      push @problem, "find failed for .$suffix: $!";
-      next;
-        };
-
-    local $/ = "\0";
-    while ( my $found = <$fh> ) {
-      chomp $found;
-      next if $found eq '';
-
-      push @path, File::Spec->rel2abs( decode('UTF-8', $found, 1) );
-    }
-
-    close $fh
-        or push @problem, "find close failed for .$suffix: $!";
-
-    @path = sort @path;
-
-    $type->{$kind} = {
-                      count => scalar @path,
-                      paths => \@path,};
+    _collect($type,$kind,\@problem,undef,"\0",$find,File::Spec->rel2abs($path),
+             '-type','f','-iname',"*.$suffix",'-print0');
   }
 
   return {
@@ -142,35 +134,7 @@ sub _locate_torrents ( $self, %arg ) {
 
   for my $kind ( @type ) {
     my $suffix = _suffix_for_type( $kind );
-    my @path;
-
-    open my $fh, '-|', $tool, "*.$suffix"
-        or do {
-      push @problem, "$command failed for .$suffix: $!";
-      next;
-        };
-
-    while ( my $found = <$fh> ) {
-      chomp $found;
-      next if $found eq '';
-
-      $found = File::Spec->rel2abs( $found );
-
-      if ( defined $root ) {
-        next if index( $found, "$root/" ) != 0;
-      }
-
-      push @path, $found;
-    }
-
-    close $fh
-        or push @problem, "$command close failed for .$suffix: $!";
-
-    @path = sort @path;
-
-    $type->{$kind} = {
-                      count => scalar @path,
-                      paths => \@path,};
+    _collect($type,$kind,\@problem,$root,"\n",$tool,"*.$suffix");
   }
 
   return {
@@ -215,31 +179,7 @@ sub _mdfind_torrents ( $self, %arg ) {
 
     push @cmd, $query;
 
-    my @path;
-
-    open my $fh, '-|', @cmd
-        or do {
-      push @problem, "mdfind failed for .$suffix: $!";
-      next;
-        };
-
-    local $/ = "\0";
-    while ( my $found = <$fh> ) {
-      chomp $found;
-      next if $found eq '';
-
-      $found = decode( 'UTF-8', $found, 1 );
-      push @path, File::Spec->rel2abs( $found );
-    }
-
-    close $fh
-        or push @problem, "mdfind close failed for .$suffix: $!";
-
-    @path = sort @path;
-
-    $type->{$kind} = {
-                      count => scalar @path,
-                      paths => \@path,};
+    _collect($type,$kind,\@problem,undef,"\0",@cmd);
   }
 
   return {
@@ -260,15 +200,18 @@ sub _mdfind_torrents ( $self, %arg ) {
 
 sub _path_torrents ( $self, $path ) {
   if ( !-e $path ) {
+    my $errno = 0+$!;
+    my $reason = "$!";
     return {
+            errno       => $errno,
             ok          => 0,
-            backend     => $self->{search_tool},
+            backend     => 'path',
             search_tool => $self->{search_tool},
             path        => $path,
             paths       => [],
             types       => _empty_types(),
             count       => 0,
-            problems    => ["path does not exist: $path"],};
+            problems    => ["Cannot stat $path: $reason"],};
   }
 
   if ( -f $path ) {
@@ -395,7 +338,18 @@ whole filesystem'
           problems    => ["unknown local search_tool: $tool"],};
 }
 
-sub scan_torrents ( $self, %arg ) {
+sub scan_torrents ($self,%arg) {
+  my $scan = $self->_scan(%arg);
+  if (!$scan->{ok}) {
+    # A partial inventory must never drive planning or reconciliation.
+    $scan->{types} = _empty_types();
+    $scan->{paths} = [];
+    $scan->{count} = 0;
+  }
+  return $scan;
+}
+
+sub _scan ( $self, %arg ) {
   my $path = $arg{path};
 
   if ( defined $path && $path ne '' ) {

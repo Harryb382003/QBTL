@@ -217,6 +217,14 @@ sub classify ($self, $parser, $store) {
         push @{$self->{errors}}, "Cannot parse $path: $failure";
         next;
       }
+      # A transient filesystem failure says nothing about the file format.
+      # Do not persist a parse verdict or propose moving any of its copies.
+      if (($parse->{condition} // '') eq 'filesystem_failed') {
+        report_error(root=>$self->{root},operation=>'read torrent',path=>$path,
+          condition=>$parse->{condition},errno=>$parse->{errno},message=>$parse->{problem});
+        push @{$self->{errors}}, "Cannot read $path: $parse->{problem}";
+        next;
+      }
       $self->{counts}{parsed}++;
       for my $field (qw(torrent_name payload_root_name payload_probe_name payload_probe_path)) {
         next unless defined $parse->{$field};
@@ -248,7 +256,15 @@ sub classify ($self, $parser, $store) {
     }
     @{$keeper}{qw(hash torrent_name)} = @{$parse}{qw(hash torrent_name)};
     for my $other (@group) {
-      if (compare($path, $other->{path}) != 0 ||
+      my $cmp = compare($path,$other->{path});
+      if ($cmp < 0) {
+        report_error(root=>$self->{root},path=>$other->{path},keeper_path=>$path,
+          condition=>'filesystem_failed',operation=>'compare duplicate',errno=>0+$!,
+          message=>"Comparison failed: $!");
+        push @{$self->{errors}}, "Comparison unavailable: $other->{path}";
+        next;
+      }
+      if ($cmp != 0 ||
           (fingerprint($path) // '') ne $keeper->{fingerprint} ||
           (fingerprint($other->{path}) // '') ne $other->{fingerprint}) {
         report_error( root => $self->{root}, message => "Cannot verify duplicate", path => $other->{path},
@@ -275,6 +291,10 @@ sub valid_source ($parser, $row) {
   my $parsed = eval { $parser->parse_file($path) };
   if ( $@ ) {
     report_error( message => "$@", path => $path, operation => 'validate repair source' );
+  }
+  if ($parsed && $parsed->{condition}) {
+    report_error(operation=>'validate repair source',path=>$path,condition=>$parsed->{condition},
+      message=>$parsed->{problem},errno=>$parsed->{errno});
   }
   return $parsed && $parsed->{ok} && $parsed->{recovery_metadata_ok}
     && valid_hash($row->{hash},'source inventory',path=>$path)

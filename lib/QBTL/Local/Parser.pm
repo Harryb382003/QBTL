@@ -2,6 +2,7 @@ package QBTL::Local::Parser;
 
 use v5.40;
 use common::sense;
+use QBTL::Process::FileIO ();
 use QBTL::InfoHash qw( valid_hash );
 use feature qw( signatures );
 
@@ -436,35 +437,9 @@ sub parse_file ( $self, $path ) {
     };
   }
 
-  if ( !-e $path ) {
-    return {
-      ok      => 0,
-      path    => $path,
-      problem => 'path does not exist',
-    };
-  }
-
-  if ( !-f $path ) {
-    return {
-      ok      => 0,
-      path    => $path,
-      problem => 'path is not a file',
-    };
-  }
-
-  my $raw = do {
-    my $fh;
-    if ( !open $fh, '<:raw', $path ) {
-      return {
-        ok      => 0,
-        path    => $path,
-        problem => "open failed: $!",
-      };
-    }
-
-    local $/;
-    <$fh>;
-  };
+  my $read = QBTL::Process::FileIO::read_file($path);
+  if (!$read->{ok}) { return $read; }
+  my $raw = $read->{bytes};
 
   my $data;
   my $decode_error;

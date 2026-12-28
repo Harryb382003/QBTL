@@ -573,6 +573,16 @@ sub add ($self,%arg) {
   if (!$current) {
     my $search = $self->_search_payload_root(torrent=>$target->{torrent},
       search_tool=>$arg{search_tool} // $self->{search_tool} // 'mdfind');
+    # This search is advisory. A failed lookup must not supply a partial
+    # save path or be mistaken for a successful search with zero matches.
+    if (!$search->{ok} && $search->{search_tool} eq 'mdfind') {
+      for my $failure (@{$search->{problems}}) {
+        report_error(operation=>'ADD payload search',condition=>'subprocess_failed',
+          operation_status=>'failed',hash=>$hash,message=>$failure);
+      }
+      return {ok=>0,status=>'payload_search_failed',
+              problems=>[map { +{error=>$_} } @{$search->{problems}}]};
+    }
     $target->{torrent}{suggested_savepath} = $search->{suggested_savepath};
   }
   return $arg{queue}->enqueue_add($target->{torrent},$live,$current ? 'repair' : 'new');
@@ -711,16 +721,12 @@ sub _search_payload_root ( $self, %arg ) {
       my $name = $target->{name};
       next if !defined $name || $name eq '';
 
-      my $fh = QBTL::Search::Spotlight::open_name_search( $mdfind, $name )
-          or do {
-        push @problem, "mdfind failed for $name: $!";
-        next;
-          };
-
-      local $/ = "\0";
-      while ( my $found = <$fh> ) {
-        chomp $found;
-        next if $found eq '';
+      my $paths = eval { QBTL::Search::Spotlight::name_search($mdfind,$name) };
+      if (!$paths) {
+        push @problem,"$@";
+        last;
+      }
+      for my $found (@$paths) {
         next if !_usable_payload_candidate( $found );
 
         my $absolute = File::Spec->rel2abs( $found );
@@ -734,10 +740,9 @@ sub _search_payload_root ( $self, %arg ) {
                                                    $absolute, $target, $torrent,
                  ),};
       }
-
-      close $fh or push @problem, "mdfind failed for $name (status $?)";
     }
 
+    if (@problem) { @candidate = (); }
     @candidate = sort {
       ( _payload_match_rank( $a->{match_kind} )
         <=> _payload_match_rank( $b->{match_kind} ) )

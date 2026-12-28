@@ -1,12 +1,11 @@
 package QBTL::DB::Direct;
 use v5.40;
 use common::sense;
+use QBTL::Process::FileIO ();
 use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 use utf8;
 use DBI;
-use Digest::MD5;
-use File::Compare qw(compare);
 use File::Temp qw(tempdir);
 use JSON::PP;
 use QBTL::DB::Execution;
@@ -62,10 +61,16 @@ sub _inventory ($cfg,$batch=undef) {
     }
     my $why=$guard->_identity_guard($r,$cfg->torrent_pool,$conflict);
     return $why if $why;
-    open my $fh,'<:raw',$src or return 'Unreadable source';
-    my $digest=Digest::MD5->new->addfile($fh)->hexdigest;
-    close $fh;
-    return 'Content changed' unless $digest eq $r->{md5} && compare($src,$keep)==0;
+    my $read = QBTL::Process::FileIO::read_file($src,1);
+    if (!$read->{ok}) {
+      report_error(operation=>'direct duplicate verification',path=>$src,message=>$read->{problem},
+        condition=>$read->{condition},errno=>$read->{errno});
+      return 'Unreadable source';
+    }
+    if ($read->{md5} ne $r->{md5}) { return 'Content changed'; }
+    my $cmp = QBTL::Process::FileIO::compare_files($src,$keep,'direct duplicate comparison');
+    if ($cmp < 0) { return 'Comparison unavailable'; }
+    if ($cmp > 0) { return 'Content changed'; }
     return $guard->_identity_guard($r,$cfg->torrent_pool,$conflict);
   };
   return ($rows,$check);
@@ -86,18 +91,18 @@ sub review ($class,$cfg) {
   open my $out,'>:encoding(UTF-8)',"$dir/review.txt" or die $!;
   my $json=JSON::PP->new->allow_nonref;
   my ($ready,$bytes,$last)=(0,0,0);
-  print $out "QBTL duplicate review — no files changed\nDirect deletion bypasses queued_for_deletion. BLOCKED entries are excluded.\n";
+  print $out "QBTL duplicate review — no files changed\nDirect deletion bypasses queued_for_deletion. BLOCKED entries are excluded.\n" or die "Cannot write review header: $!\n";
   $db->begin_work;
   for my $r (@$rows) {
     my $why=$check->($r);
     $put->execute(@$r{qw(task_number plan_id batch_number source_path keeper_path hash md5 size fingerprint keeper_fingerprint)},$why);
     if ($last != $r->{batch_number}) {
       $last=$r->{batch_number};
-      print $out "\n=== Plan $r->{plan_id} / Duplicate batch $last ===\n";
+      print $out "\n=== Plan $r->{plan_id} / Duplicate batch $last ===\n" or die "Cannot write review batch: $!\n";
     }
     my $state=$why ? "BLOCKED ($why)" : 'CANDIDATE';
     print $out "\nTask $r->{task_number}  $state  ",human_bytes($r->{size}),"\n  Duplicate  ",
-      $json->encode($r->{source_path}),"\n  Keep       ",$json->encode($r->{keeper_path}),"\n";
+      $json->encode($r->{source_path}),"\n  Keep       ",$json->encode($r->{keeper_path}),"\n" or die "Cannot write review task: $!\n";
     unless ($why) { ++$ready; $bytes+=$r->{size} }
   }
   close $out or die $!;

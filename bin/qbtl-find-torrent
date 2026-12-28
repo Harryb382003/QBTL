@@ -11,13 +11,13 @@ my @found = eval { QBTL::Search::Spotlight::torrent_candidates( $ARGV[0] ) };
 if ( $@ ) {
   my $failure = $@;
   my $root = eval { require QBTL::Config; QBTL::Config->new->installation_root };
-  report_error( root => $root, message => "$failure", operation => 'Finder Spotlight search' );
+  report_error( root => $root, message => "$failure", condition => 'subprocess_failed', operation => 'Finder Spotlight search' );
   die $failure;
 }
 for my $path ( @found ) {
   print $path, "\0" or do {
     my $failure = "Cannot write result: $!";
-    report_error( operation => 'Finder output', message => $failure );
+    report_error( condition => 'filesystem_failed', operation => 'Finder output', message => $failure );
     die "$failure\n";
   };
 }

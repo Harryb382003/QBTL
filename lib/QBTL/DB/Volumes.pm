@@ -11,6 +11,7 @@ use QBTL::Process::Errors ();
 
 use XML::Parser ();
 use QBTL::Process::Probe ();
+use QBTL::Process::FileIO ();
 
 # A failed mount listing cannot establish absence. Retain the mount key
 # after a failed diskutil lookup so sync skips just that dependency.
@@ -229,10 +230,11 @@ sub _write_reference ($queue) {
     push @lines,'#',"# Volume: $vol->[0]","# UUID: $vol->[1]","# Last known mount point: $vol->[2]";
   }
   push @lines,$end;
-  open my $in,'<:raw',$file or die "$file: $!";
-  my @st=stat $in;
-  my $old=do {local $/; <$in>};
-  close $in;
+  my @st = stat $file;
+  if (!@st) { die "Cannot stat $file: $!\n"; }
+  my $read = QBTL::Process::FileIO::read_file($file);
+  if (!$read->{ok}) { die "$file: $read->{problem}\n"; }
+  my $old = $read->{bytes};
   my $nl=$old =~ /\r\n/ ? "\r\n" : "\n";
   my $block=encode('UTF-8',join($nl,@lines).$nl);
   my $new=$old;
@@ -250,8 +252,9 @@ sub _write_reference ($queue) {
   print {$tmp} $new or die $!;
   close $tmp or die $!;
   chmod($st[2]&0777,$tmp->filename) or die $!;
-  open my $again,'<:raw',$file or die $!;
-  my $current=do {local $/; <$again>};
+  my $check = QBTL::Process::FileIO::read_file($file);
+  if (!$check->{ok}) { die "$file: $check->{problem}\n"; }
+  my $current = $check->{bytes};
   die "Configuration changed during update\n" if $current ne $old || -l $file;
   rename($tmp->filename,$file) or die $!;
 }

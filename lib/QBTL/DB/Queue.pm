@@ -29,7 +29,7 @@ sub new ( $class, $root ) {
   if (!-e $path) {
     sysopen my $new, $path, Fcntl::O_CREAT() | Fcntl::O_EXCL() | Fcntl::O_WRONLY(), 0600
       or die "Cannot create $path: $!\n";
-    close $new;
+    close $new or die "Cannot close new audit database: $!\n";
   }
   my $dbh = DBI->connect("dbi:SQLite:dbname=$path", '', '', {
     RaiseError => 1, PrintError => 0, sqlite_unicode => 1,
@@ -83,6 +83,7 @@ sub _inspect ( $self, $path ) {
   my $md5 = Digest::MD5->new->addfile($fh)->hexdigest;
   close $fh or die "Cannot close $path: $!\n";
   my $parsed = $self->{parser}->parse_file($path);
+  if ($parsed->{condition}) { die "$parsed->{problem} for $path\n"; }
   my $size = -s $path;
   die "Queue file changed during inspection\n" if _fingerprint($path) ne $before;
   return {

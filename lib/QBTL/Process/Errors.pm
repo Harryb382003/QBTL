@@ -66,6 +66,7 @@ sub report_fatal ( $failure ) {
 
 our ( $ROOT, $PREVIEW, $BUSY, %CONTEXT );
 my %operational = (
+  filesystem_failed => 2001, subprocess_failed => 2002,
   volume_probe_failed => 2101, capacity_probe_failed => 2102,
   volume => 2100, qbt_unavailable => 4000, audit_deferred => 6200,
   inventory_reconciliation_deferred => 6201,
