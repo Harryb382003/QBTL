@@ -56,7 +56,7 @@ sub report_fatal ( $failure ) {
     return;
   }
   my $condition;
-  if ( $failure =~ /\A(?:Invalid (?:relocation option|minimum_free_space)|max_batch_size must|minimum_free_percent must)/ ) {
+  if ( $failure =~ /\A(?:HOME is not set|Invalid (?:relocation option|minimum_free_space)|max_batch_size must|minimum_free_percent must)/ ) {
     $condition = 'configuration';
   } elsif ( $failure =~ /\ACancelled\s*\z/ ) {
     $condition = 'cancelled';
@@ -70,7 +70,8 @@ my %operational = (
   volume_probe_failed => 2101, capacity_probe_failed => 2102,
   volume => 2100, qbt_unavailable => 4000, audit_deferred => 6200,
   inventory_reconciliation_deferred => 6201,
-  confirmed_add => 4200, configuration => 7000, cancelled => 6000,
+  confirmed_add => 4200, configuration => 7000,
+  initialization_failed => 7001, installation_failed => 7002, cancelled => 6000,
 );
 sub log_volume_error ( %arg ) {
   $reported_failure = _one_line( $arg{exception} );

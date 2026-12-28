@@ -5,7 +5,8 @@ use v5.40;
 use common::sense;
 use feature qw( signatures );
 
-use Config::Std {def_sep => '='};
+use QBTL::Config ();
+use QBTL::Process::Probe ();
 use File::Spec;
 
 sub new ( $class, %arg ) {
@@ -92,30 +93,12 @@ sub discover_bt_backup ( $self, %arg ) {
 
 sub _discover_bt_backup_find ( $self ) {
   my $home = $self->{user_home} // $ENV{HOME} // $self->home;
-  ( my $safe_home = $home ) =~ s/'/'\\''/g;
-
-  open my $fh, '-|', "find '$safe_home' -name BT_backup -type d 2>/dev/null"
-      or return;
-
-  my @paths = <$fh>;
-  close $fh;
-
-  chomp @paths;
-
-  return @paths;
+  return @{ QBTL::Process::Probe::paths("\0",1,'find',$home,'-name','BT_backup','-type','d','-print0') };
 }
 
 sub _discover_bt_backup_mdfind ( $self ) {
-  open my $fh, '-|', 'mdfind', 'kMDItemFSName == "BT_backup"'
-      or return;
-
-  my @paths = <$fh>;
-  close $fh;
-
-  chomp @paths;
-
-  return grep { -d $_ && ( File::Spec->splitdir($_) )[-1] eq 'BT_backup' }
-      @paths;
+  my $paths = QBTL::Process::Probe::paths("\0",1,'mdfind','-0','kMDItemFSName == "BT_backup"');
+  return grep { -d $_ && ( File::Spec->splitdir($_) )[-1] eq 'BT_backup' } @$paths;
 }
 
 sub discover_user_configs ( $self, %arg ) {
@@ -158,30 +141,13 @@ sub discover_user_configs ( $self, %arg ) {
 sub _discover_user_configs_find ($self) {
     my $home = $self->{user_home} // $ENV{HOME} // $self->home;
 
-    (my $safe_home = $home) =~ s/'/'\\''/g;
-
-    my $out = $self->{out} // \*STDOUT;
-say {$out} "Searching for existing QBTL installations... this may take a while";
-
-    open my $fh, '-|', "find '$safe_home' -name .qbtlrc -type f 2>/dev/null"
-        or return;
-
-    my @paths = <$fh>;
-    close $fh;
-
-    chomp @paths;
-    return @paths;
+    # Spotlight may omit hidden files. A failed search cannot establish
+    # that this is a new installation.
+    return @{ QBTL::Process::Probe::paths("\0",1,'find',$home,'-name','.qbtlrc','-type','f','-print0') };
 }
 
 sub _discover_user_configs_mdfind ($self) {
-    open my $fh, '-|', 'mdfind', 'kMDItemFSName == ".qbtlrc"'
-        or return;
-
-    my @paths = <$fh>;
-    close $fh;
-
-    chomp @paths;
-    return @paths;
+    return @{ QBTL::Process::Probe::paths("\0",1,'mdfind','-0','kMDItemFSName == ".qbtlrc"') };
 }
 
 sub home ( $self ) {
@@ -189,8 +155,7 @@ sub home ( $self ) {
 }
 
 sub installation_config ( $self, $path ) {
-    my %config;
-    read_config $path => %config;
+    my %config = %{ QBTL::Config::read_settings($path) };
 
     return {
         path             => $path,

@@ -209,6 +209,7 @@ sub init ( $self, $result ) {
 
   if ( !$result->{ok} ) {
     say {$out} 'QBTL init completed with problems.';
+    if ($result->{failure}) { say {$out} "  $result->{failure}"; }
 
     my $local = $result->{local_scan} // {};
     if ($local->{parse_problems}) {
@@ -247,7 +248,7 @@ sub init ( $self, $result ) {
   if ( my $qbt = $result->{qbt_refresh} ) {
     say {$out} '';
     say {$out} 'qBT inventory:';
-    say {$out} '  Refreshed';
+    say {$out} $qbt->{ok} ? '  Refreshed' : '  Refresh failed';
     say {$out} '  Loaded:              ' . ( $qbt->{torrents}           // 0 );
     say {$out} '  Torrent info:         ' . ( $qbt->{info_stored}        // 0 );
     say {$out} '  Extended info:   ' . ( $qbt->{properties_stored}  // 0 );
@@ -1819,7 +1820,8 @@ sub setup ( $self, $result ) {
   if ( !$result->{ok} ) {
     say {$out} "QBTL setup failed.";
 
-    if ( $result->{db_result} && $result->{db_result}{problems} ) {
+    if ($result->{failure}) { say {$out} "  $result->{failure}"; }
+    elsif ( $result->{db_result} && $result->{db_result}{problems} ) {
       say {$out} "";
       say {$out} "Problems:";
       say {$out} "  $_" for @{$result->{db_result}{problems}};

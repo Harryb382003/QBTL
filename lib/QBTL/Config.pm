@@ -5,13 +5,30 @@ use common::sense;
 use feature qw( signatures );
 
 use Config::Std {def_sep => '='};
+use QBTL::Process::Errors qw(report_error);
+use QBTL::Process::FileIO ();
 use Cwd            qw(abs_path);
 use File::Basename qw(dirname);
 use File::Spec;
 
+# Config::Std includes source text in parse exceptions. Never forward it
+# to a log or terminal because that line may contain credentials.
+sub read_settings ($path) {
+  my $input = QBTL::Process::FileIO::read_file($path);
+  if (!$input->{ok}) { die "Cannot read configuration $path: $input->{problem}\n"; }
+  my %settings;
+  if (!eval { read_config \$input->{bytes} => %settings; 1 }) {
+    die "Malformed configuration in $path\n";
+  }
+  return \%settings;
+}
+
 sub new ( $class, %arg ) {
 
-  my $home         = $arg{home} // $ENV{HOME} // die 'HOME is not set';
+  my $home = $arg{home} // $ENV{HOME};
+  if (!defined $home || !length $home) {
+    die "HOME is not set\n";
+  }
   my $default_root = File::Spec->catdir( $home, 'QBTL' );
   my $user_config  = File::Spec->catfile( $default_root, '.qbtlrc' );
   my $lib_qbtl_dir = dirname( __FILE__ );
@@ -20,7 +37,7 @@ sub new ( $class, %arg ) {
   my $repo_config  = File::Spec->catfile( $repo_root, '.qbtlrc' );
   my $config_path  = $user_config;
 
-  if ( !-e $config_path && -e $repo_config ) {
+  if ( !lstat($config_path) && $!{ENOENT} && -e $repo_config ) {
     $config_path = $repo_config;
   }
 
@@ -42,7 +59,12 @@ sub new ( $class, %arg ) {
 
   my $self = bless \%self, $class;
 
-  $self->_load_config_file;
+  if (!eval { $self->_load_config_file; 1 }) {
+    my $failure = $@;
+    report_error(condition=>'configuration', operation=>'load configuration',
+      root=>($ENV{QBTL_LOG_DIR} ? undef : $default_root), path=>$config_path, message=>$failure, rethrow=>1);
+    die $failure;
+  }
 
   for my $key ( keys %arg ) {
     next if $key eq 'home';
@@ -90,10 +112,9 @@ sub installation_config_path ( $self ) {
 sub _load_config_file ( $self ) {
   my $path = $self->{config_path};
 
-  return if !-e $path;
-
-  my %config;
-  read_config $path => %config;
+  if (!lstat($path) && $!{ENOENT}) { return; }
+  my %config = %{ read_settings($path) };
+  $self->{installation_root} = $self->installation_root;
   my $size = $config{execution}{max_batch_size} // 100;
   die "max_batch_size must be an integer from 1 to 1000\n"
     unless $size =~ /^[1-9][0-9]*$/ && $size <= 1000;
@@ -135,6 +156,9 @@ sub _load_config_file ( $self ) {
   }
 
   if ( exists $config{installation}{root} ) {
+    if (ref $config{installation}{root} || !length $config{installation}{root}) {
+      die "Invalid installation root\n";
+    }
     $self->{installation_root} =
         $self->_expand_user_path( $config{installation}{root} );
   }
@@ -165,6 +189,9 @@ sub _load_config_file ( $self ) {
   }
 
   if ( exists $config{database}{path} ) {
+    if (ref $config{database}{path} || !length $config{database}{path}) {
+      die "Invalid database path\n";
+    }
     $self->{db_path} = $self->_expand_user_path( $config{database}{path} );
   }
 

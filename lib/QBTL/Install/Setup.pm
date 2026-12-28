@@ -7,34 +7,14 @@ use feature qw( signatures );
 use Config::Std {def_sep => '='};
 use Cwd            qw(abs_path);
 use File::Basename qw( dirname );
-use File::Path     qw( remove_tree make_path );
+use File::Path     qw( make_path );
 use File::Spec;
-use File::Temp qw( tempdir );
+use File::Temp ();
 
 use QBTL::Install::Application;
 use QBTL::Config;
 use QBTL::DB;
 use QBTL::Render::CLI;
-
-my $root = tempdir( CLEANUP => 0 );
-
-END {
-  remove_tree( $root ) if defined $root && -d $root;
-}
-
-my $home              = File::Spec->catdir( $root,            'QBTL' );
-my $discovered_root   = File::Spec->catdir( $root,            'Discovered' );
-my $discovered_dir    = File::Spec->catdir( $discovered_root, 'QBTL' );
-my $discovered_config = File::Spec->catfile( $discovered_dir, '.qbtlrc' );
-
-make_path( $discovered_dir );
-
-open my $discovered_fh, '>', $discovered_config
-    or die "write $discovered_config: $!";
-say {$discovered_fh} "[installation]";
-say {$discovered_fh} "root = \$home/Discovered";
-say {$discovered_fh} "config = \$home/Discovered/QBTL/.qbtlrc";
-close $discovered_fh;
 
 sub new ( $class, %arg ) {
   $arg{config} //= QBTL::Config->new;
@@ -267,6 +247,7 @@ sub query_installation_paths ( $self, %arg ) {
       ? $self->_application->discover_user_configs(
                                            local_search => $arg{local_search}, )
       : {ok => 1, paths => [], configs => [], count => 0};
+  if (!$discovery->{ok}) { die "Configuration discovery failed\n"; }
   my $existing = $self->_select_installation_config( $discovery );
 
   if ( $existing->{root} && $existing->{config_dir} ) {
@@ -410,31 +391,35 @@ sub write_installation_config ( $self, $installation ) {
   my $dir     = dirname( $path );
   my $existed = -e $path ? 1 : 0;
   make_path( $dir ) if !-d $dir;
-  my %config;
-  my $source = $self->{repo_config_path};
-  if ( -e $path ) {
-    read_config $path => %config;
-    $source = $path;
-  } elsif ( defined $source && -e $source ) {
-    read_config $source => %config;
-  }
+  if (-l $path) { die "Refusing to replace configuration symlink $path\n"; }
+  my $source = $existed ? $path : $self->{repo_config_path};
+  my $config = defined $source && -e $source ? QBTL::Config::read_settings($source) : {};
 
-  $config{installation}{root} =
+  $config->{installation}{root} =
       $self->_contract_home_path( $installation->{root} );
-  $config{installation}{config} =
+  $config->{installation}{config} =
       $self->_contract_home_path( $installation->{config_path} );
 
-  $config{local}{torrent_pool} //=
+  $config->{local}{torrent_pool} //=
       $self->_contract_home_path(
         File::Spec->catdir( $installation->{root}, 'torrents' )
       );
 
-  write_config %config => $path;
-
   if ( $installation->{bt_backup} && $installation->{bt_backup}{path} ) {
-    $config{installation}{bt_backup} =
+    $config->{installation}{bt_backup} =
         $self->_contract_home_path( $installation->{bt_backup}{path} );
   }
+
+  # Serialize in memory so write and close errors are checked before
+  # replacing the user's file. Keep the temporary file on the same volume.
+  my $bytes = '';
+  if (!eval { write_config $config => \$bytes; 1 }) {
+    die "Cannot serialize configuration for $path\n";
+  }
+  my $tmp = File::Temp->new(DIR=>$dir, TEMPLATE=>'.qbtlrc-XXXXXXXX');
+  print {$tmp} $bytes or die "Cannot write configuration $path: $!\n";
+  close $tmp or die "Cannot close configuration $path: $!\n";
+  rename $tmp->filename, $path or die "Cannot replace configuration $path: $!\n";
 
   return {
           ok      => 1,

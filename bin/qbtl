@@ -12,6 +12,7 @@ use QBTL::Process::Errors qw( begin_error_run );
 # Catch exceptions escaping the application only. Internal eval blocks often
 # implement expected recovery and must never trigger a global die hook.
 begin_error_run();
+local $QBTL::Process::Errors::PREVIEW = scalar grep { $_ eq '--dry-run' } @ARGV;
 my $app;
 local $QBTL::Process::Errors::CONTEXT{command} =
   QBTL::Process::Diagnostics::command( @ARGV );

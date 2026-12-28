@@ -46,11 +46,56 @@ sub browse ( $self ) {
   return $self->{browse};
 }
 
-sub init ( $self ) {
+# Only the outer entry point reports a failed operation. In particular,
+# setup may run installation, and both must return the same failure.
+sub _startup ($self,$operation,$run) {
+  my $result = eval { $run->() };
+  my $failure = $@;
+  if ($result && $result->{ok}) { return $result; }
+
+  if ($result && $result->{reported}) { return $result; }
+  my $condition = $operation eq 'init' ? 'initialization_failed' : 'installation_failed';
+  if ($failure =~ /\A(?:Malformed configuration|Cannot .*?configuration|Refusing to replace configuration)/) {
+    $condition = 'configuration';
+  }
+  # Preserve the DEV diagnostic route for programming errors.
+  if ($failure =~ /(?:Can't locate object method|Undefined subroutine|Can't call method|Not a (?:HASH|ARRAY) reference)/) {
+    die $failure;
+  }
+  if ($failure =~ /\ACancelled\s*\z/) { die $failure; }
+  $result //= {ok=>0, status=>$condition, problems=>[{error=>$failure}]};
+  my $db = $result->{db_result} // {};
+  my $problem = ($result->{problems} // $db->{problems} // [])->[0];
+  my $message = ref $problem eq 'HASH' ? $problem->{error} : $problem;
+  if (!$message) {
+    my @failed = grep { $result->{$_} && !$result->{$_}{ok} } qw(preferences qbt_refresh local_scan);
+    $message = @failed ? 'Failed steps: ' . join(', ',@failed) : $result->{status} // $condition;
+  }
+  $result->{failure} = $message;
+  report_error(condition=>$condition, operation=>$operation, message=>$message,
+    root=>$self->{config}->installation_root, operation_status=>'failed',
+    path=>ref $problem eq 'HASH' ? $problem->{path} : undef);
+  return $result;
+}
+
+sub init ($self)    { return $self->_startup('init', sub { $self->_init }); }
+sub install ($self) { return $self->_startup('install', sub { $self->_install }); }
+sub setup ($self)   { return $self->_startup('setup', sub { $self->_setup }); }
+
+sub _init ( $self ) {
   my $started = time;
   my $db_path = $self->{config}->db_path;
 
-  for my $path ( $db_path, "$db_path-wal", "$db_path-shm" ) {
+  # Check all reset targets before removing the first one.
+  my @targets = ($db_path, "$db_path-wal", "$db_path-shm");
+  for my $path (@targets) {
+    if (!lstat($path) && $!{ENOENT}) { next; }
+    if (-l $path || !-f $path) {
+      return {ok=>0,status=>'db_reset_failed',problems=>[{path=>$path,
+        error=>"Cannot reset non-regular database file $path"}]};
+    }
+  }
+  for my $path (@targets) {
     next if !-e $path;
 
     if ( !unlink $path ) {
@@ -82,32 +127,11 @@ sub init ( $self ) {
   my $dbh = $connect->{dbh};
   my $migration = $db->migrate($dbh);
   my $qbt = $self->qbt;
-  my $raw_preferences = $qbt->preferences;
   my $preferences = $qbt->preferences;
-#   my $preferences = $raw_preferences->{ok}
-#       ? $qbt->refresh_preferences(
-#           dbh         => $dbh,
-#           db          => $db,
-#           preferences => $raw_preferences->{preferences} // {},
-#         )
-#       : {
-#           ok       => 0,
-#           action   => 'qbt_preferences_refresh',
-#           problems => [
-#             { error => 'qBittorrent app/preferences request failed' },
-#           ],
-#         };
-
-
   my $refresh = $qbt->refresh_API_torrents_metadata(
     dbh => $dbh,
     db  => $db,
   );
-
-#     my $qbt_status = $qbt->status(
-#     dbh => $dbh,
-#     db  => $db,
-#   );
 
   my $local_scan = $self->local->scan(
     threshold => $self->{config}->metadata_promoter_threshold,
@@ -115,15 +139,12 @@ sub init ( $self ) {
 
   $dbh->disconnect;
 
-#  my $export_dedupe = $self->_qbt_export_dedupe_result;
-
   my $elapsed = time - $started;
 
   return {
     ok => $preferences->{ok}
       && $refresh->{ok}
       && $local_scan->{ok}
-#                     && $export_dedupe->{ok}
       ? 1
       : 0,
 
@@ -140,9 +161,10 @@ sub init ( $self ) {
   };
 }
 
-sub install ( $self ) {
+sub _install ( $self ) {
   my $installer    = $self->_installer;
   my $local_search = $installer->_detect_local_search_tool;
+  if (!$local_search->{ok}) { return $local_search; }
   my $bt_backup = $installer->_application->discover_bt_backup(
                                                local_search => $local_search, );
 
@@ -159,6 +181,7 @@ sub install ( $self ) {
   my $home        = $installation->{root};
   my $config_path = $installation->{config_path};
 
+  if (!length $home || !length $config_path) { die "Invalid installation paths\n"; }
   my @dirs = ( $home, "$home/logs", "$home/backups", "$home/tmp", );
 
   my @created;
@@ -177,6 +200,7 @@ sub install ( $self ) {
   $installation->{bt_backup} = $bt_backup;
 
   my $config_result = $installer->write_installation_config( $installation );
+  if (!$config_result->{ok}) { return $config_result; }
   my $db_result;
   my $db = $self->{db}
       // QBTL::DB->new( db_path => File::Spec->catfile( $home, 'qbtl.db' ) );
@@ -221,6 +245,7 @@ sub install ( $self ) {
 sub _installer ( $self ) {
   $self->{installer} //=
       QBTL::Install::Setup->new(
+                          config       => $self->{config},
                           home         => $self->{config}->installation_root,
                           user_home    => $self->{config}->home,
                           default_root => $self->{config}->installation_root,
@@ -782,16 +807,6 @@ sub run_cli ( $self, @argv ) {
   }
 
   if ( $cmd eq 'setup' ) {
-    my $setup =
-        QBTL::Install::Setup->new(
-                          home         => $self->{config}->installation_root,
-                          user_home    => $self->{config}->home,
-                          default_root => $self->{config}->installation_root,
-                          repo_config_path => $self->{config}->repo_config_path,
-                          exists $self->{setup_interactive}
-                          ? ( interactive => $self->{setup_interactive} )
-                          : (), );
-
     return $self->{renderer}->setup( $self->setup );
   }
 
@@ -1094,7 +1109,7 @@ sub search ( $self ) {
   return $self->{search};
 }
 
-sub setup ( $self ) {
+sub _setup ( $self ) {
   my $root        = $self->{config}->installation_root;
   my $config_path = $self->{config}->installation_config_path;
 
@@ -1102,7 +1117,7 @@ sub setup ( $self ) {
     say {$self->{renderer}->{out}} 'QBTL is not installed; starting
 installation.';
 
-    my $install = $self->install;
+    my $install = $self->_install;
 
     return $install if !$install->{ok};
 
@@ -1110,7 +1125,12 @@ installation.';
   }
 
   my $queue_dirs = $self->_installer->ensure_queue_dirs( $root );
-  $self->_reconcile_queues($root);
+  if (!$queue_dirs->{ok}) { return $queue_dirs; }
+  if ($self->_reconcile_queues($root)) {
+    # Reconciliation already recorded the specific failure.
+    return {ok=>0, reported=>1, status=>'audit_deferred',
+            failure=>'Queue or inventory reconciliation deferred'};
+  }
 
   return {
           ok         => 1,
