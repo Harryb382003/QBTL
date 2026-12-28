@@ -6,7 +6,7 @@ use QBTL::InfoHash qw( valid_hash text_hash );
 use QBTL::Process::Errors qw( report_error );
 use feature qw( signatures );
 
-use JSON::PP       qw( decode_json encode_json );
+use JSON::PP       qw( encode_json );
 use File::Basename qw( dirname basename );
 use File::Spec;
 
@@ -23,34 +23,20 @@ sub api ( $self ) {
   return $self->{api};
 }
 
-sub _decode_preferences ( $self, $result ) {
-  return {} if !$result->{ok};
-
+# HTTP success alone cannot authorize replacing retained evidence. Only
+# a decoded container of the expected type (including [] or {}) can do so.
+sub _decode_payload ($result,$endpoint,$type,$hash=undef) {
+  if (!$result->{ok}) { return undef; }
   my $body = $result->{body} // '';
-
-  my $preferences = eval { decode_json( $body ) };
-
-  if ( $@ || ref( $preferences ) ne 'HASH' ) {
-    report_error( operation => '_decode_preferences', message => 'Invalid qBittorrent JSON response, expected HASH' );
-    return {};
+  my $value = eval { JSON::PP->new->utf8(!utf8::is_utf8($body))->decode($body) };
+  if ($@ || ref($value) ne $type) {
+    # JSON exceptions can include excerpts containing credentials.
+    my $reason = $@ ? 'malformed JSON' : 'unexpected JSON type';
+    report_error(operation=>$endpoint,hash=>$hash,http_code=>$result->{code},
+      operation_status=>'rejected',message=>"Invalid qBittorrent response ($reason, expected $type)");
+    return undef;
   }
-
-  return $preferences;
-}
-
-sub _decode_object ( $self, $result ) {
-  return {} if !$result->{ok};
-
-  my $body = $result->{body} // '';
-
-  my $object = eval { decode_json( $body ) };
-
-  if ( $@ || ref( $object ) ne 'HASH' ) {
-    report_error( operation => '_decode_object', message => 'Invalid qBittorrent JSON response, expected HASH' );
-    return {};
-  }
-
-  return $object;
+  return $value;
 }
 
 # Wait until any authentication retry is resolved. Only retain the
@@ -123,28 +109,29 @@ sub _API_torrents_fetch ( $self, $method, %arg ) {
   }
 
   _report_request( $result, "torrents/$method", $hash );
-  my $payload = $method eq 'properties'
-      ? $self->_decode_object( $result )
-      : $self->_decode_info_rows( $result );
-
+  my $type = $method eq 'properties' ? 'HASH' : 'ARRAY';
+  my $payload = _decode_payload($result,"torrents/$method",$type,$hash);
   my $response = {
-    ok      => $result->{ok} ? 1 : 0,
+    ok      => defined($payload) ? 1 : 0,
     action  => "qbt_torrents_$method",
     method  => $method,
     request => $request,
     result  => $result,
-    count   => ref( $payload ) eq 'HASH' ? scalar keys $payload->%* : scalar
-$payload->@*,
   };
+  if (defined $payload) {
+    $response->{count} = $type eq 'HASH' ? scalar keys %$payload : scalar @$payload;
+  }
 
   $response->{hash} = $hash if defined $hash;
   $response->{properties} = $payload if $method eq 'properties';
   $response->{rows}       = $payload if $method ne 'properties';
   $response->{login}      = $login   if $login;
   $response->{retried}    = 1        if $retried;
-  $response->{problems}   = [ {error => "qBittorrent torrents/$method request
-failed"}, ]
-      if !$response->{ok};
+  if (!$response->{ok}) {
+    if ($result->{ok}) { $response->{status} = 'invalid_response'; }
+    my $failure = $result->{ok} ? 'invalid response' : 'request failed';
+    $response->{problems} = [{error=>"qBittorrent torrents/$method $failure"}];
+  }
 
   return $response;
 }
@@ -164,13 +151,7 @@ sub live_inventory ($self,%params) {
   my $response = $self->info(%params);
   return undef unless $response->{ok};
   my $rows = $response->{rows};
-  # info() also returns [] for malformed JSON. Never treat that as an
-  # authoritative empty client. LWP may already have decoded UTF-8.
-  if (!@$rows) {
-    my $body = $response->{result}{body} // '';
-    $rows = eval { JSON::PP->new->utf8(!utf8::is_utf8($body))->decode($body) };
-    return undef unless ref($rows) eq 'ARRAY';
-  }
+  if (ref($rows) ne 'ARRAY') { return undef; }
   my %live;
   for my $row (@$rows) {
     my $hash = ref($row) eq 'HASH' ? $row->{hash} : undef;
@@ -340,7 +321,7 @@ sub refresh_API_torrents_metadata ( $self, %arg ) {
         push $summary->{problems}->@*, {
           hash   => $hash,
           method => $method,
-          error  => "qBittorrent torrents/$method request failed",
+          error  => ($fetch->{status} // '') eq 'invalid_response' ? $fetch->{problems}[0]{error} : "qBittorrent torrents/$method request failed",
         };
         next;
       }
@@ -381,7 +362,7 @@ sub refresh_API_torrents_metadata ( $self, %arg ) {
       push $summary->{problems}->@*, {
         hash   => $hash,
         method => 'trackers',
-        error  => 'qBittorrent torrents/trackers request failed',
+        error  => ($fetch->{status} // '') eq 'invalid_response' ? $fetch->{problems}[0]{error} : 'qBittorrent torrents/trackers request failed',
       };
       next;
     }
@@ -434,8 +415,9 @@ sub log_main ( $self, %params ) {
   my $request = $self->{api}->log_main( %params );
   my $result  = $self->{api}->execute_request( $request );
 
+  my $login;
   if ( !$result->{ok} && ( $result->{code} // 0 ) =~ /\A(?:401|403)\z/ ) {
-    my $login = $self->login;
+    $login = $self->login;
 
     if ( !$login->{ok} ) {
       return {
@@ -447,23 +429,15 @@ sub log_main ( $self, %params ) {
     }
 
     $result = $self->{api}->execute_request( $request );
-
-    _report_request( $result, 'qbt_log_main' );
-    return {
-            ok      => $result->{ok} ? 1 : 0,
-            action  => 'qbt_log_main',
-            request => $request,
-            result  => $result,
-            login   => $login,
-            retried => 1,};
   }
 
-  _report_request( $result, 'qbt_log_main' );
+  _report_request($result,'qbt_log_main');
+  my $entries = _decode_payload($result,'log/main','ARRAY');
   return {
-          ok      => $result->{ok} ? 1 : 0,
-          action  => 'qbt_log_main',
-          request => $request,
-          result  => $result,};
+    ok => defined($entries) ? 1 : 0,
+    action => 'qbt_log_main', request=>$request, result=>$result,
+    entries=>$entries, ($login ? (login=>$login,retried=>1) : ()),
+  };
 }
 
 sub login ( $self, %arg ) {
@@ -504,15 +478,15 @@ sub preferences ( $self ) {
   }
 
   _report_request( $result, 'preferences' );
-  my $preferences = $self->_decode_preferences( $result );
+  my $preferences = _decode_payload($result,'app/preferences','HASH');
 
   my $response = {
-                  ok          => $result->{ok} ? 1 : 0,
+                  ok          => defined($preferences) ? 1 : 0,
                   action      => 'qbt_preferences',
                   request     => $request,
                   result      => $result,
                   preferences => $preferences,
-                  count       => scalar keys %{$preferences},};
+                  count       => defined($preferences) ? scalar keys %{$preferences} : undef,};
 
   if ( $login ) {
     $response->{login} = $login;
@@ -553,7 +527,7 @@ sub with_qbt_log_context ( $self, %arg ) {
   $log_params{last_known_id} = $last_id if defined $last_id;
 
   my $log_response = $self->log_main( %log_params );
-  my $log_entries  = $self->_decode_log_entries( $log_response->{result} );
+  my $log_entries = $log_response->{entries};
 
   my $action_ok =
          !$action_error
@@ -570,7 +544,7 @@ sub with_qbt_log_context ( $self, %arg ) {
           action_error  => $action_error || undef,
           log_response  => $log_response,
           log_entries   => $log_entries,
-          log_count     => scalar @{$log_entries},};
+          log_count     => defined($log_entries) ? scalar @{$log_entries} : undef,};
 }
 
 # This entry point only plans work. A repair must never silently turn
@@ -981,23 +955,8 @@ sub _preference_value ( $self, $value ) {
   return ( $value, 'string' );
 }
 
-sub _decode_log_entries ( $self, $result ) {
-  return [] if !$result || !$result->{ok};
-
-  my $body = $result->{body} // '';
-
-  my $rows = eval { JSON::PP->new->utf8(!utf8::is_utf8($body))->decode($body) };
-
-  if ( $@ || ref( $rows ) ne 'ARRAY' ) {
-    report_error( operation => '_decode_log_entries', message => 'Invalid qBittorrent JSON response, expected ARRAY' );
-    return [];
-  }
-
-  return $rows;
-}
-
 sub _last_log_id ( $self, $log_response ) {
-  my $entries = $self->_decode_log_entries( $log_response->{result} );
+  my $entries = $log_response->{entries} // [];
   my $last_id;
 
   for my $entry ( @{$entries} ) {
@@ -1009,21 +968,6 @@ sub _last_log_id ( $self, $log_response ) {
   }
 
   return $last_id;
-}
-
-sub _decode_info_rows ( $self, $result ) {
-  return [] if !$result->{ok};
-
-  my $body = $result->{body} // '';
-
-  my $rows = eval { JSON::PP->new->utf8(!utf8::is_utf8($body))->decode($body) };
-
-  if ( $@ || ref( $rows ) ne 'ARRAY' ) {
-    report_error( operation => '_decode_info_rows', message => 'Invalid qBittorrent JSON response, expected ARRAY' );
-    return [];
-  }
-
-  return $rows;
 }
 
 1;
