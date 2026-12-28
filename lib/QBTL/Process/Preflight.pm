@@ -6,13 +6,28 @@ use feature qw( signatures );
 use POSIX qw( ceil );
 use File::Basename qw( dirname );
 
+use QBTL::Process::Probe ();
+
 sub _available ($dir) {
   local $ENV{LC_ALL} = 'C';
-  open my $df, '-|', '/bin/df', '-Pk', $dir or return undef;
-  my @lines = <$df>;
-  return undef unless close($df) && @lines >= 2;
-  return undef unless $lines[-1] =~ /\s+(\d+)\s+\d+\s+(\d+)\s+\d+%\s/;
-  return { capacity => $1 * 1024, free => $2 * 1024 };
+  my $raw = QBTL::Process::Probe::capture('/bin/df','-Pk',$dir);
+  my @lines = split /\n/,$raw;
+  if (@lines != 2 || $lines[0] !~ /^Filesystem\s+1024-blocks\b/ ||
+      $lines[1] !~ /^.+?\s+(\d+)\s+\d+\s+(\d+)\s+\d+%\s+\/.*$/) {
+    die "Malformed df -Pk response\n";
+  }
+  return {capacity=>$1 * 1024,free=>$2 * 1024};
+}
+
+sub _capacity ($path,$probe) {
+  return QBTL::Process::Probe::checked('df',$path,sub {
+    my $data = $probe->($path);
+    if (ref($data) ne 'HASH' || ($data->{capacity} // '') !~ /\A[1-9][0-9]*\z/ ||
+        ($data->{free} // '') !~ /\A[0-9]+\z/ || $data->{free} > $data->{capacity}) {
+      die "Invalid or unavailable storage capacity\n";
+    }
+    return {capacity=>$data->{capacity},free=>$data->{free}};
+  });
 }
 
 sub summarize ($class, $items, $reserve, $probe = \&_available) {
@@ -35,7 +50,7 @@ sub summarize ($class, $items, $reserve, $probe = \&_available) {
       my $device = $ok ? "$s[0]" : "unavailable:$dir";
       $dirs{$dir} = $device;
       $volumes{$device} //= {
-        %{ $ok ? ($probe->($parent) // {}) : {} }, required=>0,
+        %{ $ok ? (_capacity($parent,$probe) // {}) : {} }, required=>0,
         directories=>[], bytes=>0,
       };
       push @{$volumes{$device}{directories}}, $dir;

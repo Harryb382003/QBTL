@@ -39,6 +39,7 @@ sub _open ($file,$dry) {
 # A replacement disk mounted under the same name cannot prove absence.
 sub _external ($ctx,$row,$dev) {
   require QBTL::DB::Volumes;
+  local $QBTL::Process::Errors::ROOT = $ctx->{root};
   $ctx->{mounts} //= QBTL::DB::Volumes::snapshot() // {};
   my $mount = QBTL::DB::Volumes::_mount($row->{path},$ctx->{mounts});
   my $v = $ctx->{mounts}{$mount};

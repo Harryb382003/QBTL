@@ -513,6 +513,7 @@ sub new ($class, $root, $limit=100) {
   $dbh->do('CREATE TABLE IF NOT EXISTS retired_numbers(category TEXT PRIMARY KEY,last INTEGER NOT NULL)');
   $self->_upgrade_plans;
   QBTL::DB::Volumes::schema($dbh,$root);
+  local $QBTL::Process::Errors::ROOT = $root;
   $self->{mounts}=QBTL::DB::Volumes::snapshot();
   QBTL::DB::Volumes::sync($self,$self->{mounts});
   return $self;

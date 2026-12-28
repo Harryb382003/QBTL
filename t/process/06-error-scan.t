@@ -24,6 +24,11 @@ for my $n ( 1, 2 ) {
 # This scan fixture has no qBittorrent server. Exercise parser reporting
 # without issuing network requests or generating transport events.
 $app->local->{live_inventory} = sub { return {} };
+# This test counts parser events only. Host disk permissions and the
+# number of mounted drives must not change that count.
+local *QBTL::DB::Volumes::snapshot = sub {
+  return {'/System/Volumes/Data'=>{uuid=>'LOCAL',name=>'Fixture'}};
+};
 my @warnings;
 local $SIG{__WARN__} = sub { push @warnings, @_ };
 {

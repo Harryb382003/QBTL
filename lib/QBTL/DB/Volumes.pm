@@ -9,38 +9,80 @@ use Unicode::Normalize qw(NFC);
 use QBTL::DB;
 use QBTL::Process::Errors ();
 
-# Take one mount snapshot per operation. Never infer an outage from -e,
-# a missing file or a failed diskutil probe.
+use XML::Parser ();
+use QBTL::Process::Probe ();
+
+# A failed mount listing cannot establish absence. Retain the mount key
+# after a failed diskutil lookup so sync skips just that dependency.
 sub snapshot () {
-  open my $mount,'-|','/sbin/mount' or return;
-  my %vol;
-  while ( my $entry = <$mount> ) {
-    next unless $entry =~ m{^(/dev/disk\w+) on (/System/Volumes/Data|/Volumes/.+) \([^()]+\)$};
-    my ($device,$path)=($1,decode('UTF-8',$2));
-    $vol{$path}={device=>$device};
-  }
-  return unless close $mount && exists $vol{'/System/Volumes/Data'};
-  for my $path (keys %vol) {
-    my $v=$vol{$path};
-    my $pid=open my $fh,'-|';
-    next unless defined $pid;
-    if (!$pid) {
-      open STDERR,'>','/dev/null' or exit 1;
-      exec '/usr/sbin/diskutil','info','-plist',$v->{device} or exit 1;
+  my $map = QBTL::Process::Probe::checked('mount','/System/Volumes/Data',sub {
+    my $raw = QBTL::Process::Probe::capture('/sbin/mount');
+    my %vol;
+    for my $entry (split /\n/,$raw) {
+      if ($entry !~ m{^.+? on (/.*) \([^()]+\)$}) {
+        die "Malformed mount listing\n";
+      }
+      if ($entry !~ m{^(/dev/disk\w+) on (/System/Volumes/Data|/Volumes/.+) \([^()]+\)$}) {
+        # A different filesystem (for example a NAS) may occupy a
+        # registered mount. Keep it unverified instead of implying absence.
+        if ($entry =~ m{^.+? on (/Volumes/.+) \([^()]+\)$}) {
+          my $path = decode('UTF-8',$1,Encode::FB_CROAK | Encode::LEAVE_SRC);
+          $vol{$path} = {};
+        }
+        next;
+      }
+      my ($device,$path) = ($1,decode('UTF-8',$2,Encode::FB_CROAK | Encode::LEAVE_SRC));
+      if (exists $vol{$path}) { die "Ambiguous mount listing\n"; }
+      $vol{$path} = {device=>$device};
     }
-    my $xml=do {local $/; <$fh>};
-    next unless close $fh && $xml;
-    my ($uuid)=$xml =~ m{<key>VolumeUUID</key>\s*<string>([0-9A-Fa-f-]+)</string>};
-    my ($name)=$xml =~ m{<key>VolumeName</key>\s*<string>(.*?)</string>}s;
-    next unless $uuid && defined $name;
-    $name=decode('UTF-8',$name);
-    $name =~ s/&lt;/</g;
-    $name =~ s/&gt;/>/g;
-    $name =~ s/&amp;/&/g;
-    $v->{devno}=(stat $path)[0];
-    @$v{qw(uuid name)}=(uc $uuid,NFC($name));
+    if (!exists $vol{'/System/Volumes/Data'}) { die "Incomplete mount listing\n"; }
+    return \%vol;
+  });
+  if (!$map) { return undef; }
+  for my $path (sort keys %$map) {
+    my $device = $map->{$path}{device};
+    if (!defined $device) { next; }
+    my $identity = QBTL::Process::Probe::checked('diskutil',$path,sub {
+      my $xml = QBTL::Process::Probe::capture('/usr/sbin/diskutil','info','-plist',$device);
+      my $fields = _identity($xml);
+      if ($fields->{DeviceNode} ne $device || $fields->{MountPoint} ne $path) {
+        die "Mount changed during diskutil lookup for $device\n";
+      }
+      my @st = stat $path;
+      if (!@st) { die "Cannot stat mounted volume $device: $!\n"; }
+      return {device=>$device, uuid=>uc($fields->{VolumeUUID}),
+              name=>NFC($fields->{VolumeName}), devno=>$st[0]};
+    });
+    if ($identity) { $map->{$path} = $identity; }
   }
-  return \%vol;
+  return $map;
+}
+
+# Only read direct dictionary fields. XML parsing also decodes escaped
+# volume names and rejects truncated output before any UUID is trusted.
+sub _identity ($xml) {
+  my (%fields,$key,$text);
+  my $parser = XML::Parser->new(NoExpand=>1, Handlers=>{
+    ExternEnt=>sub { return ''; },
+    Start=>sub ($p,$tag,@attrs) { $text = ''; },
+    Char=>sub ($p,$chunk) { $text .= $chunk; },
+    End=>sub ($p,$tag) {
+      my @parents = $p->context;
+      if (@parents != 2 || $parents[0] ne 'plist' || $parents[1] ne 'dict') { return; }
+      if ($tag eq 'key') { $key = $text; return; }
+      if ($tag eq 'string' && defined $key) { $fields{$key} = $text; }
+      $key = undef;
+    },
+  });
+  my $ok = eval { $parser->parse($xml); 1 };
+  if (!$ok) { die "Malformed diskutil property list\n"; }
+  for my $field (qw(VolumeName DeviceNode MountPoint VolumeUUID)) {
+    if (!length($fields{$field} // '')) { die "Missing diskutil $field\n"; }
+  }
+  if ($fields{VolumeUUID} !~ /\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z/) {
+    die "Invalid diskutil VolumeUUID\n";
+  }
+  return \%fields;
 }
 
 # Log outside the failing SQLite operation. Keep the original exception
@@ -341,6 +383,7 @@ sub blocked ($queue,$kind,$row) {
     next unless defined $v->{devno};
     my $now=(stat $mount)[0];
     next if defined $now && $now==$v->{devno};
+    local $QBTL::Process::Errors::ROOT = $queue->{root};
     $queue->{mounts}=snapshot();
     sync($queue,$queue->{mounts});
     return "Volume changed for $role";
@@ -376,6 +419,10 @@ sub report ($queue,$map,$name=undef,$batch=undef) {
       for my $d (@$deps) {
         my @matches=grep { ($_->{uuid}//'') eq $d->{uuid} } values %$map;
         next if @matches==1 && (($map->{$d->{mount}}//{})->{uuid}//'') eq $d->{uuid};
+        if (exists $map->{$d->{mount}} && !$map->{$d->{mount}}{uuid}) {
+          push @why,"$d->{name} unverified";
+          next;
+        }
         push @why,$d->{name}.(@matches ? ' remounted or ambiguous' : exists $map->{$d->{mount}} ? ' identity mismatch' : ' offline');
       }
       my $note=@why ? join(', ',@why) : 'returned, awaiting revalidation';
