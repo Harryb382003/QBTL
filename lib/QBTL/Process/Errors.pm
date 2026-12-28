@@ -34,11 +34,13 @@ my @ERRORS = (
                 code    => ERR_TORRENT_BDECODE_FAILED,
                 match   => qr/\Abdecode failed\b/,
                 handler => '_handler_problem_torrent',
+                preview_safe => 1,
                },
                {
                 code    => ERR_TORRENT_INFO_MISSING,
                 match   => qr/\Amissing info dictionary\b/,
                 handler => '_handler_problem_torrent',
+                preview_safe => 1,
                }, );
 
 my %SEEN_THIS_RUN;
@@ -222,7 +224,17 @@ sub has_error ( %arg ) {
     dispatch => $known ? 'specific' : 'generic',
   };
   if ( $PREVIEW ) {
-    return { %$event, has_error => 1, handled => 0, logged => 0, known => $known ? 1 : 0 };
+    # Only pure disposition handlers may run without the normal log and
+    # dispatch cycle. Unknown or failed previews never authorize a proposal.
+    my $decision = {};
+    if ( $known && $known->{preview_safe} ) {
+      my $result = eval {
+        my $handler = __PACKAGE__->can($known->{handler});
+        $handler->( %arg, message => $message );
+      };
+      if ( ref($result) eq 'HASH' ) { $decision = $result; }
+    }
+    return { %$event, %$decision, has_error => 1, handled => 0, logged => 0, known => $known ? 1 : 0 };
   }
   # Persist before dispatch. A missing result means execution was interrupted.
   my $logged = _log( $primary, $event );

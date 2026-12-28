@@ -107,8 +107,13 @@ sub discover ($self, $paths, $cache) {
 # whole-file equality from a torrent name or infohash alone.
 sub cached ($self, $cache, $qbt, $scope) {
   $scope = File::Spec->rel2abs($scope) if defined $scope;
-  my %metadata;
+  my (%metadata,%failures);
   for my $row (values %$cache) {
+    if ($row->{md5} && defined $row->{parse_problem} && !$row->{parse_ok}) {
+      # Only the pre-cull keeper has a parse record. Include copies with
+      # the same digest and length in the deferred, cached plan.
+      $failures{$row->{md5}}{$row->{size} // ''} = $row->{parse_problem};
+    }
     next unless $row->{md5} && $row->{parse_ok};
     $metadata{$row->{md5}} = $row;
   }
@@ -120,8 +125,15 @@ sub cached ($self, $cache, $qbt, $scope) {
     $row->{device} = (split /:/, $row->{fingerprint})[0];
     $row->{pool} = _under($path,"$self->{root}/torrents") || _under($path,$self->{pool});
     $self->{counts}{cached}++;
-    if (($row->{parse_problem} // '') =~ /^bdecode failed:/) {
-      $self->_propose('problems',$row,'cached bdecode failure');
+    my $problem = $row->{parse_problem};
+    if (!defined $row->{parse_ok} && !$row->{hash} && exists $failures{$row->{md5}}) {
+      $problem = $failures{$row->{md5}}{$row->{size} // ''};
+    }
+    if (defined $problem && !$row->{parse_ok}) {
+      # Replay the decision without reporting a historical error again.
+      local $QBTL::Process::Errors::PREVIEW = 1;
+      my $decision = report_error(message=>$problem,path=>$path,operation=>'cached parse');
+      $self->_plan_failure($decision,$problem,$row);
       next;
     }
     if ( !valid_hash($row->{hash},'cached inventory',path=>$path,root=>$self->{root}) ) { next; }
@@ -168,6 +180,21 @@ sub _propose ($self, $action, $row, $reason, $keeper = undef) {
   };
 }
 
+# The handler determines eligibility. _propose still enforces category
+# selection and pool protection. No disposition here executes a move.
+sub _plan_failure ($self,$decision,$problem,@rows) {
+  if ($decision && ($decision->{action} // '') eq 'problem_torrent'
+      && $decision->{quarantinable}) {
+    for my $row (@rows) {
+      $self->_propose('problems',$row,"parse error $decision->{code}");
+    }
+    return;
+  }
+  if (!$decision || !$decision->{action}) {
+    push @{$self->{errors}}, "Unclassified $rows[0]{path}: " . ($problem // 'unknown');
+  }
+}
+
 # Pre-cull only identical bytes. Different outer metadata stays independent.
 sub classify ($self, $parser, $store) {
   for my $key (sort keys %{$self->{groups}}) {
@@ -211,13 +238,12 @@ sub classify ($self, $parser, $store) {
       push @{$self->{errors}}, "Invalid infohash for $path";
       next;
     }
-    $store->($keeper, $parse) unless $cached && $cached->{parse_ok};
+    my $decision;
+    if (!$cached || !$cached->{parse_ok}) {
+      $decision = $store->($keeper,$parse);
+    }
     if (!$parse->{ok}) {
-      if (($parse->{problem} // '') =~ /^bdecode failed:/) {
-        $self->_propose('problems', $_, 'bdecode failure') for $keeper, @group;
-      } else {
-        push @{$self->{errors}}, "Unclassified $path: " . ($parse->{problem} // 'unknown');
-      }
+      $self->_plan_failure($decision,$parse->{problem},$keeper,@group);
       next;
     }
     @{$keeper}{qw(hash torrent_name)} = @{$parse}{qw(hash torrent_name)};

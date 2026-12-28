@@ -142,7 +142,10 @@ sub _scan_common ( $self, %arg ) {
       return {ok=>1, plan=>$plan, cached=>1};
     }
     $plan->discover($scan->{types}{torrent}{paths}, $cache);
-    $plan->classify($self->parser, sub {});
+    $plan->classify($self->parser, sub ($keeper,$parse) {
+      if (!$parse->{ok}) { return _report_parse_error($parse,$keeper->{path}); }
+      return;
+    });
     $plan->finish($self->parser, $qbt, $self->{live_inventory});
     QBTL::DB::Execution->preview($plan);
     if (-f $self->{db_path}) {
@@ -194,6 +197,7 @@ sub _scan_common ( $self, %arg ) {
             push @parse_problem_detail, $result->{parse_problem_detail};
           }
           die "Could not save torrent metadata\n" unless $result->{parse_problem} || $result->{parsed};
+          return $result->{disposition};
         });
         delete $plan->{on_parse_exception};
         my $link = $dbh->prepare('UPDATE LOC_torrents SET hash=? WHERE path=?');
@@ -485,6 +489,7 @@ sub _store_torrent_contents ( $self, %arg ) {
     parsed        => $parse->{ok} ? 1 : 0,
     parse_problem => $parse->{ok} ? 0 : 1,
 
+    disposition => $error,
     parse_problem_detail => $parse->{ok}
     ? undef
     : {
